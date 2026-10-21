@@ -136,15 +136,52 @@ def test(opts: argparse.Namespace) -> int:
     Returns:
         Exit status code (``0`` on success).
     """
+    env = os.environ.copy()
     firmware_targets = [
         target.strip()
         for target in opts.firmware_targets.split(",")
         if target.strip()
     ]
+    for build_target in firmware_targets:
+        cmd = [
+            "cros",
+            "build-packages",
+            "-v",
+            "--board",
+            build_target,
+            "chromeos-base/ec-utils",
+            "sys-boot/chromeos-bootimage",
+            "sys-boot/coreboot",
+            "sys-boot/depthcharge",
+            "chromeos-base/vboot_reference",
+        ]
+        log_cmd(cmd, env=env)
+        subprocess.run(
+            cmd,
+            env=env,
+            check=True,
+        )
+        cmd = [
+            "cros_run_unit_tests",
+            "--emerge-verbose",
+            "--board",
+            build_target,
+            "--packages",
+            "sys-boot/chromeos-bootimage "
+            "sys-boot/coreboot "
+            "sys-boot/depthcharge "
+            "chromeos-base/vboot_reference",
+            "--filter-only-cros-workon",
+            "--no-testable-packages-ok",
+        ]
+        log_cmd(cmd, env=env)
+        subprocess.run(cmd, check=True, env=env, stdin=subprocess.DEVNULL)
     return ui_rointerop.run_ui_rointerop_tests(
         firmware_targets=firmware_targets,
         checkout_root=ROOT_DIR,
-        cpus=int(opts.cpus),
+        cpus=max(
+            1, int(getattr(opts, "cpus", None) or multiprocessing.cpu_count())
+        ),
         warn_only=True,
     )
 
