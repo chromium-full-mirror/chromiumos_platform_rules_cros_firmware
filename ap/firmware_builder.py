@@ -11,7 +11,9 @@ It gets invoked by chromite/api/controller/firmware.py.
 
 import argparse
 import collections
+import contextlib
 import glob
+import json
 import logging
 import multiprocessing
 import os
@@ -21,6 +23,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 # pylint: disable=import-error
 from google.protobuf import json_format
@@ -48,12 +51,25 @@ IMAGE_CONFIG_KINDS = (
 )
 
 
+def _get_cpu_count(opts):
+    """Return clamped positive CPU budget from opts or host cpu_count."""
+    raw_cpus = getattr(opts, "cpus", None)
+    if raw_cpus is not None:
+        return max(1, int(raw_cpus))
+    return max(1, multiprocessing.cpu_count())
+
+
 def build(_opts):
     """Builds one AP firmware targets.
 
     Reads FW_NAME from the adjacent firmware_target script,
     and builds that firmware.
     """
+    write_metrics(
+        getattr(_opts, "metrics", None), firmware_pb2.FwBuildMetricList()
+    )
+    if getattr(_opts, "code_coverage", False):
+        return 0
     env = get_build_env(_opts)
 
     firmware_targets = get_sharded_targets(_opts, env)
@@ -469,6 +485,156 @@ def collect_ap_lcov(checkout_root, work_dir, cpus=4):
     return out_info if success and out_info.is_file() else None
 
 
+def write_metrics(metrics_path, metric_list):
+    """Writes a MetricList protobuf message as JSON."""
+    if not metrics_path:
+        return
+    path = pathlib.Path(metrics_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json_format.MessageToJson(metric_list), encoding="utf-8")
+
+
+def _build_lcov_metrics(info_path):
+    """Build FwTestMetricList with ALL_MERGED coverage stats from info_path."""
+    metrics = firmware_pb2.FwTestMetricList()
+    if info_path and pathlib.Path(info_path).is_file():
+        covered, total = parse_lcov_coverage(info_path)
+        metric = metrics.value.add()
+        metric.name = "ALL_MERGED"
+        metric.covered_lines = covered
+        metric.total_lines = total
+        metric.coverage_percent = (
+            round(100.0 * covered / total, 1) if total > 0 else 0.0
+        )
+    return metrics
+
+
+def get_coverage_work_dir():
+    """Returns the directory used for coverage artifacts."""
+    try:
+        return repository_prep.find_checkout() / "build" / "ap"
+    except FileNotFoundError:
+        return pathlib.Path(tempfile.gettempdir()) / (
+            f"ap_coverage_{os.getuid()}"
+        )
+
+
+def bundle_coverage(opts, bundle_dir, info):
+    """Packages lcov.info into coverage.tbz2 when code_coverage is enabled."""
+    if not getattr(opts, "code_coverage", False):
+        return
+    tarball_path = (bundle_dir / "coverage.tbz2").resolve()
+    lcov_file = next(
+        (
+            d / "lcov.info"
+            for d in (get_coverage_work_dir(), bundle_dir)
+            if (d / "lcov.info").is_file()
+        ),
+        None,
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        if lcov_file:
+            work_cwd = lcov_file.parent.resolve()
+        else:
+            (pathlib.Path(tmpdir) / "lcov.info").write_text(
+                "", encoding="utf-8"
+            )
+            work_cwd = pathlib.Path(tmpdir)
+
+        cmd = ["tar", "cfj", str(tarball_path), "lcov.info"]
+        log_cmd(cmd, cwd=work_cwd)
+        subprocess.run(cmd, check=True, cwd=work_cwd, stdin=subprocess.DEVNULL)
+
+    meta = info.objects.add()
+    meta.file_name = "coverage.tbz2"
+    meta.lcov_info.type = (
+        firmware_pb2.FirmwareArtifactInfo.LcovTarballInfo.LcovType.LCOV
+    )
+
+
+def merge_shards(opts):
+    """Merges coverage artifacts from multiple build shards into one report."""
+    merge_dir = pathlib.Path(opts.merge_dir).resolve()
+    if not merge_dir.is_dir():
+        print(
+            f"Error: Merge directory {opts.merge_dir} does not exist.",
+            file=sys.stderr,
+        )
+        return 1
+
+    output_tbz = merge_dir / "coverage.tbz2"
+    out_dir = get_coverage_work_dir().resolve()
+    merged_info = out_dir / "lcov.info"
+    extracted_infos = []
+    with (
+        contextlib.redirect_stdout(sys.stderr),
+        tempfile.TemporaryDirectory() as tmpdir,
+    ):
+        tmp_path = pathlib.Path(tmpdir)
+        tbz_files = sorted(
+            p
+            for p in merge_dir.rglob("*.tbz2")
+            if p.is_file() and p.resolve() != output_tbz
+        )
+        for idx, tbz_path in enumerate(tbz_files):
+            shard_tmp = tmp_path / f"shard_{idx}_{tbz_path.stem}"
+            shard_tmp.mkdir(parents=True, exist_ok=True)
+            cmd = ["tar", "xjf", str(tbz_path.resolve())]
+            log_cmd(cmd, cwd=shard_tmp)
+            try:
+                subprocess.run(
+                    cmd,
+                    cwd=shard_tmp,
+                    check=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                )
+                extracted_infos.extend(
+                    p
+                    for p in sorted(shard_tmp.rglob("*.info"))
+                    if p.is_file() and p.stat().st_size > 0
+                )
+            except subprocess.CalledProcessError as e:
+                print(f"Error: Failed to extract {tbz_path}: {e}")
+                return 1
+
+        for p in sorted(merge_dir.rglob("*.info")):
+            if (
+                p.is_file()
+                and p.resolve() != merged_info
+                and p.stat().st_size > 0
+                and p not in extracted_infos
+            ):
+                extracted_infos.append(p)
+        if not extracted_infos:
+            print(f"Error: No .info files found to merge in {merge_dir}")
+            return 1
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if not merge_lcov_files(
+            extracted_infos, merged_info, cpus=_get_cpu_count(opts)
+        ):
+            print("Error: Failed to merge LCOV files.")
+            return 1
+
+        cmd = ["tar", "cfj", str(output_tbz), "lcov.info"]
+        log_cmd(cmd, cwd=out_dir)
+        subprocess.run(
+            cmd,
+            cwd=out_dir,
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+        )
+
+        metrics = _build_lcov_metrics(merged_info)
+        write_metrics(getattr(opts, "metrics", None), metrics)
+    print(
+        json.dumps({"metrics": json_format.MessageToDict(metrics)}), flush=True
+    )
+    return 0
+
+
 def log_cmd(cmd, env=None, cwd=None):
     """Log subprocess command."""
     if cwd:
@@ -505,6 +671,23 @@ def test(opts: argparse.Namespace) -> int:
     env = get_build_env(opts)
     firmware_targets = get_sharded_targets(opts, env)
     shard_index, _ = get_shard_info(opts, env)
+    write_metrics(
+        getattr(opts, "metrics", None), firmware_pb2.FwTestMetricList()
+    )
+    if getattr(opts, "code_coverage", False):
+        if shard_index not in (None, 1):
+            return 0
+        merged_info = collect_ap_lcov(
+            repository_prep.find_checkout(),
+            get_coverage_work_dir(),
+            cpus=_get_cpu_count(opts),
+        )
+        if merged_info is None:
+            return 1
+        write_metrics(
+            getattr(opts, "metrics", None), _build_lcov_metrics(merged_info)
+        )
+        return 0
     if shard_index in (None, 1):
         host_cmd = [
             "cros_run_unit_tests",
@@ -545,9 +728,7 @@ def test(opts: argparse.Namespace) -> int:
     return ui_rointerop.run_ui_rointerop_tests(
         firmware_targets=firmware_targets,
         checkout_root=ROOT_DIR,
-        cpus=max(
-            1, int(getattr(opts, "cpus", None) or multiprocessing.cpu_count())
-        ),
+        cpus=_get_cpu_count(opts),
         warn_only=True,
     )
 
@@ -609,7 +790,12 @@ def bundle(opts: argparse.Namespace) -> int:
     info.bcs_version_info.version_string = opts.bcs_version
     version = opts.bcs_version or get_version()
     bundle_dir = get_bundle_dir(opts)
-    firmware_targets = get_sharded_targets(opts)
+    bundle_coverage(opts, bundle_dir, info)
+    firmware_targets = (
+        []
+        if getattr(opts, "code_coverage", False)
+        else get_sharded_targets(opts)
+    )
     for build_target in firmware_targets:
         tarball_dir = os.path.join(bundle_dir, build_target)
         if not os.path.isdir(tarball_dir):
@@ -733,6 +919,7 @@ def parse_args(args):
 
     parser.add_argument(
         "--cpus",
+        type=int,
         default=multiprocessing.cpu_count(),
         help="The number of cores to use.",
     )
@@ -747,8 +934,16 @@ def parse_args(args):
     parser.add_argument(
         "--metrics",
         dest="metrics",
-        required=True,
+        required=False,
+        default=None,
         help="File to write the json-encoded MetricsList proto message.",
+    )
+    parser.add_argument(
+        "--code-coverage",
+        dest="code_coverage",
+        action="store_true",
+        default=False,
+        help="Build host-based unit tests for code coverage.",
     )
 
     parser.add_argument(
@@ -823,6 +1018,16 @@ def parse_args(args):
 
     test_cmd = sub_cmds.add_parser("bundle", help="Create an artifact tarball.")
     test_cmd.set_defaults(func=bundle)
+    merge_cmd = sub_cmds.add_parser(
+        "merge-shards",
+        help="Merges coverage artifacts from multiple build shards",
+    )
+    merge_cmd.add_argument(
+        "--merge-dir",
+        required=True,
+        help="Directory containing shard coverage.tbz2 files to merge.",
+    )
+    merge_cmd.set_defaults(func=merge_shards)
 
     return parser.parse_args(args)
 
@@ -834,7 +1039,7 @@ def main(args):
         print("Must select a valid sub command!")
         return -1
 
-    if getattr(opts.func, "__name__", "") == "bundle":
+    if getattr(opts.func, "__name__", "") in ("bundle", "merge_shards"):
         return opts.func(opts)
 
     logging.basicConfig(level=logging.INFO)

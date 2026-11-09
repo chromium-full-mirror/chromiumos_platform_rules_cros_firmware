@@ -8,9 +8,11 @@ import argparse
 from collections.abc import Mapping
 import contextlib
 import io
+import json
 import os
 import pathlib
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -396,6 +398,176 @@ class FirmwareBuilderTest(unittest.TestCase):
             mock_run.side_effect = subprocess.CalledProcessError(2, ["make"])
             with self.assertRaises(subprocess.CalledProcessError):
                 firmware_builder.collect_ap_lcov(tmp, tmp / "work", cpus=2)
+
+    @mock.patch(
+        "firmware_builder.ui_rointerop.run_ui_rointerop_tests", return_value=0
+    )
+    @mock.patch("firmware_builder.repository_prep.find_checkout")
+    @mock.patch("firmware_builder.collect_ap_lcov")
+    @mock.patch("firmware_builder.subprocess.run")
+    def test_code_coverage_build_and_test_gating(
+        self, mock_run, mock_collect, mock_find_checkout, mock_ui_rointerop
+    ):
+        """Verify --code-coverage skips ROMs, clamps cpus, and gates shard 1."""
+        ns = argparse.Namespace
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            mock_find_checkout.return_value = tmp
+            b_metrics = tmp / "build_metrics.json"
+            cov_b = ns(
+                firmware_targets="brya",
+                code_coverage=True,
+                metrics=str(b_metrics),
+            )
+            self.assertEqual(firmware_builder.build(cov_b), 0)
+            mock_run.assert_not_called()
+            self.assertTrue(b_metrics.is_file())
+
+            s2 = ns(
+                firmware_targets="brya,skyrim",
+                code_coverage=True,
+                shard_count=2,
+                shard_index=2,
+            )
+            self.assertEqual(firmware_builder.test(s2), 0)
+            mock_collect.assert_not_called()
+
+            mock_collect.return_value = None
+            self.assertEqual(
+                firmware_builder.test(
+                    ns(code_coverage=True, firmware_targets="", cpus=0)
+                ),
+                1,
+            )
+            self.assertEqual(mock_collect.call_args[1]["cpus"], 1)
+
+            fake_lcov = tmp / "lcov.info"
+            fake_lcov.write_text(
+                "TN:\nSF:/src/a.c\nLF:50\nLH:40\nend_of_record\n",
+                encoding="utf-8",
+            )
+            t_metrics = tmp / "test_metrics.json"
+            mock_collect.return_value = fake_lcov
+            cov_t = ns(
+                firmware_targets="brya",
+                code_coverage=True,
+                cpus=4,
+                metrics=str(t_metrics),
+            )
+            self.assertEqual(firmware_builder.test(cov_t), 0)
+            mock_ui_rointerop.assert_not_called()
+            data = json.loads(t_metrics.read_text(encoding="utf-8"))
+            self.assertEqual(data["value"][0]["coveragePercent"], 80.0)
+            parsed = firmware_builder.parse_args(
+                ["--cpus", "8", "--code-coverage", "test"]
+            )
+            self.assertEqual((parsed.cpus, parsed.code_coverage), (8, True))
+
+    @mock.patch("firmware_builder.repository_prep.find_checkout")
+    def test_bundle_coverage_relative_dir_and_existing_lcov(
+        self, mock_find_checkout
+    ):
+        """Verify bundle packages existing or placeholder lcov into rel dir."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            mock_find_checkout.return_value = tmp
+            prev_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                opts = argparse.Namespace(
+                    firmware_targets="brya",
+                    output_dir="rel_bundle",
+                    metadata="meta.json",
+                    bcs_version="1.0",
+                    code_coverage=True,
+                )
+                self.assertEqual(firmware_builder.bundle(opts), 0)
+                self.assertTrue((tmp / "rel_bundle/coverage.tbz2").is_file())
+                self.assertFalse((tmp / "rel_bundle/lcov.info").exists())
+
+                work_dir = tmp / "build/ap"
+                work_dir.mkdir(parents=True)
+                (work_dir / "lcov.info").write_text(
+                    "TN:\nSF:/src/a.c\nLF:2\nLH:1\nend_of_record\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(firmware_builder.bundle(opts), 0)
+                with tarfile.open(tmp / "rel_bundle/coverage.tbz2") as tf:
+                    self.assertIn(
+                        "LF:2", tf.extractfile("lcov.info").read().decode()
+                    )
+            finally:
+                os.chdir(prev_cwd)
+
+    @mock.patch("firmware_builder.repository_prep.prepared_workspace")
+    @mock.patch("firmware_builder.repository_prep.find_checkout")
+    def test_merge_shards_outputs_json_for_subdirs_and_fails_closed(
+        self, mock_find_checkout, mock_prep
+    ):
+        """Verify merge_shards merges subdirs via rel path and emits JSON."""
+        ns = argparse.Namespace
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            mock_find_checkout.return_value = tmp
+            shards_dir = tmp / "shards"
+            (shards_dir / "sub").mkdir(parents=True)
+            for bad_dir in (tmp / "missing", shards_dir):
+                with mock.patch("sys.stderr", io.StringIO()):
+                    self.assertEqual(
+                        firmware_builder.merge_shards(
+                            ns(merge_dir=str(bad_dir))
+                        ),
+                        1,
+                    )
+
+            shards = (
+                (
+                    "shard1.tbz2",
+                    "TN:\nSF:/a.c\nDA:1,1\nDA:2,0\nLF:2\nLH:1\nend_of_record\n",
+                ),
+                (
+                    "sub/coverage.tbz2",
+                    "TN:\nSF:/a.c\nDA:2,2\nLF:1\nLH:1\nend_of_record\n",
+                ),
+            )
+            for name, lcov_txt in shards:
+                src = tmp / "lcov.info"
+                src.write_text(lcov_txt, encoding="utf-8")
+                with tarfile.open(shards_dir / name, "w:bz2") as tf:
+                    tf.add(src, arcname="lcov.info")
+            (shards_dir / "empty.info").write_text("", encoding="utf-8")
+            (shards_dir / "coverage.tbz2").write_bytes(b"stale-ignored")
+
+            stdout_buf = io.StringIO()
+            prev_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with (
+                    mock.patch("sys.stdout", stdout_buf),
+                    mock.patch("sys.stderr", io.StringIO()),
+                ):
+                    self.assertEqual(
+                        firmware_builder.main(
+                            ["merge-shards", "--merge-dir", "shards"]
+                        ),
+                        0,
+                    )
+            finally:
+                os.chdir(prev_cwd)
+            mock_prep.assert_not_called()
+            payload = json.loads(stdout_buf.getvalue())
+            self.assertEqual(
+                payload["metrics"]["value"][0]["coveragePercent"], 100.0
+            )
+
+            (shards_dir / "corrupt.tbz2").write_bytes(b"not-a-valid-bz2")
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(
+                    firmware_builder.merge_shards(
+                        ns(merge_dir=str(shards_dir), cpus=2)
+                    ),
+                    1,
+                )
 
 
 if __name__ == "__main__":
