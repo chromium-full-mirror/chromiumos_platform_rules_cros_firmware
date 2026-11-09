@@ -55,7 +55,7 @@ def build(_opts):
     """
     env = get_build_env(_opts)
 
-    firmware_targets = _opts.firmware_targets.split(",")
+    firmware_targets = get_sharded_targets(_opts, env)
 
     for build_target in firmware_targets:
         cmd = [
@@ -131,6 +131,53 @@ def get_build_env(opts: argparse.Namespace) -> dict[str, str]:
     return env
 
 
+def get_shard_info(opts=None, env=None):
+    """Extract 1-based (shard_index, shard_count) from opts or USE env."""
+    shard_index = getattr(opts, "shard_index", None)
+    shard_count = getattr(opts, "shard_count", None)
+    target_env = env if env is not None else os.environ
+
+    if shard_index is None:
+        raw_idx = target_env.get("FIRMWARE_SHARD_INDEX")
+        if raw_idx and raw_idx.isdigit() and int(raw_idx) > 0:
+            shard_index = int(raw_idx)
+    if shard_count is None:
+        raw_cnt = target_env.get("FIRMWARE_SHARD_COUNT")
+        if raw_cnt and raw_cnt.isdigit() and int(raw_cnt) > 0:
+            shard_count = int(raw_cnt)
+
+    for flag in target_env.get("USE", "").split():
+        if shard_index is None:
+            m = re.match(r"^(?:firmware_)?shard_index_(\d+)$", flag)
+            if m and int(m.group(1)) > 0:
+                shard_index = int(m.group(1))
+        if shard_count is None:
+            m = re.match(r"^(?:firmware_)?shard_count_(\d+)$", flag)
+            if m and int(m.group(1)) > 0:
+                shard_count = int(m.group(1))
+    return shard_index, shard_count
+
+
+def get_sharded_targets(opts, env=None):
+    """Splits opts.firmware_targets on ',' and returns this shard's slice."""
+    raw_targets = getattr(opts, "firmware_targets", "") or ""
+    targets = [t.strip() for t in raw_targets.split(",") if t.strip()]
+    shard_index, shard_count = get_shard_info(opts, env)
+    if shard_count is not None or shard_index is not None:
+        if (
+            not shard_count
+            or not shard_index
+            or shard_count < 1
+            or shard_index < 1
+            or shard_index > shard_count
+        ):
+            raise ValueError(
+                f"Invalid shard_index {shard_index} for count {shard_count}"
+            )
+        return targets[(shard_index - 1) :: shard_count]
+    return targets
+
+
 def log_cmd(cmd, env=None, cwd=None):
     """Log subprocess command."""
     if cwd:
@@ -165,22 +212,22 @@ def test(opts: argparse.Namespace) -> int:
         Exit status code (``0`` on success).
     """
     env = get_build_env(opts)
-    host_cmd = [
-        "cros_run_unit_tests",
-        "--emerge-verbose",
-        "--host",
-        "--packages",
-        " ".join(HOST_TEST_PACKAGES),
-        "--filter-only-cros-workon",
-        "--no-testable-packages-ok",
-    ]
-    log_cmd(host_cmd, env=env)
-    subprocess.run(host_cmd, check=True, env=env, stdin=subprocess.DEVNULL)
-    firmware_targets = [
-        target.strip()
-        for target in opts.firmware_targets.split(",")
-        if target.strip()
-    ]
+    firmware_targets = get_sharded_targets(opts, env)
+    shard_index, _ = get_shard_info(opts, env)
+    if shard_index in (None, 1):
+        host_cmd = [
+            "cros_run_unit_tests",
+            "--emerge-verbose",
+            "--host",
+            "--packages",
+            " ".join(HOST_TEST_PACKAGES),
+            "--filter-only-cros-workon",
+            "--no-testable-packages-ok",
+        ]
+        log_cmd(host_cmd, env=env)
+        subprocess.run(host_cmd, check=True, env=env, stdin=subprocess.DEVNULL)
+    if not firmware_targets:
+        return 0
     for build_target in firmware_targets:
         cmd = [
             "cros",
@@ -271,7 +318,7 @@ def bundle(opts: argparse.Namespace) -> int:
     info.bcs_version_info.version_string = opts.bcs_version
     version = opts.bcs_version or get_version()
     bundle_dir = get_bundle_dir(opts)
-    firmware_targets = opts.firmware_targets.split(",")
+    firmware_targets = get_sharded_targets(opts)
     for build_target in firmware_targets:
         tarball_dir = os.path.join(bundle_dir, build_target)
         if not os.path.isdir(tarball_dir):
@@ -401,7 +448,8 @@ def parse_args(args):
 
     parser.add_argument(
         "--firmware-targets",
-        required=True,
+        required=False,
+        default="",
         help="Comma-separated list of firmware targets (~boards).",
     )
 
@@ -459,6 +507,19 @@ def parse_args(args):
         help="Directory containing source overrides to copy. Can be specified "
         "multiple times. Defaults to upstream_overrides/src-override and "
         "ec-private/src-override.",
+    )
+
+    parser.add_argument(
+        "--shard-index",
+        type=int,
+        default=None,
+        help="1-based index of this build/test shard.",
+    )
+    parser.add_argument(
+        "--shard-count",
+        type=int,
+        default=None,
+        help="Total number of build/test shards.",
     )
 
     sub_cmds = parser.add_subparsers(required=True)

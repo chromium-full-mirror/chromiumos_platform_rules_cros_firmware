@@ -9,6 +9,7 @@ from collections.abc import Mapping
 import contextlib
 import io
 import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -220,6 +221,86 @@ class FirmwareBuilderTest(unittest.TestCase):
                 cpus=4,
                 warn_only=True,
             )
+
+    def test_get_sharded_targets_round_robin_and_use_flags(self):
+        """Verify 1-based round-robin slicing, empty shards, and USE parsing."""
+        targets_str = "t1,t2,t3,t4,t5"
+        for idx, exp in ((1, ["t1", "t4"]), (2, ["t2", "t5"]), (3, ["t3"])):
+            opts = argparse.Namespace(
+                firmware_targets=targets_str, shard_count=3, shard_index=idx
+            )
+            self.assertEqual(firmware_builder.get_sharded_targets(opts), exp)
+
+        empty_opts = argparse.Namespace(
+            firmware_targets="t1,t2", shard_count=6, shard_index=4
+        )
+        self.assertEqual(firmware_builder.get_sharded_targets(empty_opts), [])
+
+        with mock.patch.dict(
+            os.environ,
+            {"USE": "chrome_internal shard_count_4 shard_index_2"},
+            clear=True,
+        ):
+            use_opts = argparse.Namespace(firmware_targets="t1,t2,t3,t4")
+            self.assertEqual(
+                firmware_builder.get_sharded_targets(use_opts), ["t2"]
+            )
+
+    def test_get_sharded_targets_invalid_index(self):
+        """Verify ValueError on out-of-range or non-positive shard indices."""
+        for idx in (0, 5):
+            opts = argparse.Namespace(
+                firmware_targets="t1,t2", shard_count=4, shard_index=idx
+            )
+            with self.assertRaises(ValueError):
+                firmware_builder.get_sharded_targets(opts)
+
+    @mock.patch(
+        "firmware_builder.ui_rointerop.run_ui_rointerop_tests", return_value=0
+    )
+    @mock.patch("firmware_builder.write_metadata")
+    @mock.patch("firmware_builder.subprocess.run")
+    @mock.patch("firmware_builder.log_cmd")
+    def test_sharded_build_test_and_bundle_behavior(
+        self, _mock_log, mock_run, mock_write_meta, mock_ui_rointerop
+    ):
+        """Verify empty shards succeed and host tests run only on shard 1."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            empty_shard = argparse.Namespace(
+                firmware_targets="t1,t2",
+                shard_count=4,
+                shard_index=3,
+                avb_enabled=False,
+                output_dir=os.path.join(tmpdir, "bundle"),
+                metadata=os.path.join(tmpdir, "meta"),
+                bcs_version="1234.0.0",
+            )
+            self.assertEqual(firmware_builder.build(empty_shard), 0)
+            self.assertEqual(firmware_builder.test(empty_shard), 0)
+            mock_run.assert_not_called()
+            mock_ui_rointerop.assert_not_called()
+            self.assertEqual(firmware_builder.bundle(empty_shard), 0)
+            mock_write_meta.assert_called_once()
+
+        shard2 = argparse.Namespace(
+            firmware_targets="t1,t2",
+            shard_count=4,
+            shard_index=2,
+            avb_enabled=False,
+            cpus=2,
+        )
+        self.assertEqual(firmware_builder.test(shard2), 0)
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertEqual(
+            mock_run.call_args_list[0][0][0][:5],
+            ["cros", "build-packages", "-v", "--board", "t2"],
+        )
+        mock_ui_rointerop.assert_called_once_with(
+            firmware_targets=["t2"],
+            checkout_root=firmware_builder.ROOT_DIR,
+            cpus=2,
+            warn_only=True,
+        )
 
 
 if __name__ == "__main__":
