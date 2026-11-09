@@ -124,5 +124,103 @@ class FirmwareBuilderBuildEnvTest(unittest.TestCase):
             self.assertEqual(env["PATH"], "/usr/bin")
 
 
+class FirmwareBuilderTest(unittest.TestCase):
+    """Unit tests for AP firmware_builder functions."""
+
+    def test_get_build_env_preserves_use_and_adds_avb(self):
+        """Verify get_build_env preserves existing flags and adds avb."""
+        with mock.patch.dict(
+            os.environ, {"USE": "chrome_internal shard_index_1"}, clear=True
+        ):
+            opts = argparse.Namespace(avb_enabled=True)
+            env = firmware_builder.get_build_env(opts)
+            self.assertEqual(
+                env.get("USE"), "chrome_internal shard_index_1 avb"
+            )
+
+    def test_get_build_env_avb_disabled(self):
+        """Verify get_build_env does not add avb when disabled."""
+        with mock.patch.dict(
+            os.environ, {"USE": "chrome_internal"}, clear=True
+        ):
+            opts = argparse.Namespace(avb_enabled=False)
+            env = firmware_builder.get_build_env(opts)
+            self.assertEqual(env.get("USE"), "chrome_internal")
+
+    def test_get_build_env_avb_deduplication(self):
+        """Verify avb flag is not duplicated if already present."""
+        with mock.patch.dict(os.environ, {"USE": "avb"}, clear=True):
+            opts = argparse.Namespace(avb_enabled=True)
+            env = firmware_builder.get_build_env(opts)
+            self.assertEqual(env.get("USE"), "avb")
+
+    def test_get_build_env_empty(self):
+        """Verify get_build_env works when USE is not in os.environ."""
+        with mock.patch.dict(os.environ, {}, clear=True):
+            opts = argparse.Namespace(avb_enabled=False)
+            env = firmware_builder.get_build_env(opts)
+            self.assertNotIn("USE", env)
+
+            opts_avb = argparse.Namespace(avb_enabled=True)
+            env_avb = firmware_builder.get_build_env(opts_avb)
+            self.assertEqual(env_avb.get("USE"), "avb")
+
+    @mock.patch(
+        "firmware_builder.ui_rointerop.run_ui_rointerop_tests", return_value=0
+    )
+    @mock.patch("firmware_builder.subprocess.run")
+    @mock.patch("firmware_builder.log_cmd")
+    def test_test_runs_build_packages_before_unit_tests(
+        self, mock_log, mock_run, mock_ui_rointerop
+    ):
+        """Verify test() runs host tests, build-packages, and board tests."""
+        del mock_log
+        with mock.patch.dict(
+            os.environ, {"USE": "chrome_internal"}, clear=True
+        ):
+            opts = argparse.Namespace(
+                firmware_targets=" brya , ",
+                avb_enabled=True,
+                cpus=4,
+            )
+            self.assertEqual(firmware_builder.test(opts), 0)
+            self.assertEqual(mock_run.call_count, 3)
+
+            host_cmd = mock_run.call_args_list[0][0][0]
+            host_env = mock_run.call_args_list[0][1].get("env", {})
+            self.assertEqual(host_cmd[0], "cros_run_unit_tests")
+            self.assertIn("--host", host_cmd)
+            host_pkg_arg = host_cmd[host_cmd.index("--packages") + 1]
+            self.assertEqual(
+                host_pkg_arg.split(),
+                list(firmware_builder.HOST_TEST_PACKAGES),
+            )
+            self.assertEqual(host_env.get("USE"), "chrome_internal avb")
+
+            build_pkg_cmd = mock_run.call_args_list[1][0][0]
+            self.assertEqual(
+                build_pkg_cmd[:5],
+                ["cros", "build-packages", "-v", "--board", "brya"],
+            )
+            for pkg in firmware_builder.BOARD_BUILD_PACKAGES:
+                self.assertIn(pkg, build_pkg_cmd)
+            self.assertNotIn("sys-apps/coreboot-utils", build_pkg_cmd)
+
+            board_test_cmd = mock_run.call_args_list[2][0][0]
+            board_pkg_arg = board_test_cmd[
+                board_test_cmd.index("--packages") + 1
+            ]
+            self.assertEqual(
+                board_pkg_arg.split(),
+                list(firmware_builder.BOARD_TEST_PACKAGES),
+            )
+            mock_ui_rointerop.assert_called_once_with(
+                firmware_targets=["brya"],
+                checkout_root=firmware_builder.ROOT_DIR,
+                cpus=4,
+                warn_only=True,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

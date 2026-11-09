@@ -53,15 +53,7 @@ def build(_opts):
     Reads FW_NAME from the adjacent firmware_target script,
     and builds that firmware.
     """
-    env = os.environ.copy()
-    if _opts.avb_enabled:
-        use_flags = [
-            flag
-            for flag in env.get("USE", "").split()
-            if flag not in ("avb", "-avb")
-        ]
-        use_flags.append("avb")
-        env["USE"] = " ".join(use_flags)
+    env = get_build_env(_opts)
 
     firmware_targets = _opts.firmware_targets.split(",")
 
@@ -103,6 +95,42 @@ def build(_opts):
     return 0
 
 
+BOARD_BUILD_PACKAGES = (
+    "chromeos-base/ec-utils",
+    "chromeos-base/vboot_reference",
+    "sys-boot/chromeos-bootimage",
+    "sys-boot/coreboot",
+    "sys-boot/depthcharge",
+    "sys-boot/libpayload",
+)
+
+BOARD_TEST_PACKAGES = (
+    "chromeos-base/vboot_reference",
+    "sys-boot/coreboot",
+    "sys-boot/depthcharge",
+    "sys-boot/libpayload",
+)
+
+HOST_TEST_PACKAGES = (
+    "chromeos-base/vboot_reference",
+    "sys-apps/coreboot-utils",
+)
+
+
+def get_build_env(opts: argparse.Namespace) -> dict[str, str]:
+    """Returns env dict preserving existing USE flags and adding avb."""
+    env = os.environ.copy()
+    if getattr(opts, "avb_enabled", False):
+        use_flags = [
+            flag
+            for flag in env.get("USE", "").split()
+            if flag not in ("avb", "-avb")
+        ]
+        use_flags.append("avb")
+        env["USE"] = " ".join(use_flags)
+    return env
+
+
 def log_cmd(cmd, env=None, cwd=None):
     """Log subprocess command."""
     if cwd:
@@ -136,7 +164,18 @@ def test(opts: argparse.Namespace) -> int:
     Returns:
         Exit status code (``0`` on success).
     """
-    env = os.environ.copy()
+    env = get_build_env(opts)
+    host_cmd = [
+        "cros_run_unit_tests",
+        "--emerge-verbose",
+        "--host",
+        "--packages",
+        " ".join(HOST_TEST_PACKAGES),
+        "--filter-only-cros-workon",
+        "--no-testable-packages-ok",
+    ]
+    log_cmd(host_cmd, env=env)
+    subprocess.run(host_cmd, check=True, env=env, stdin=subprocess.DEVNULL)
     firmware_targets = [
         target.strip()
         for target in opts.firmware_targets.split(",")
@@ -149,28 +188,17 @@ def test(opts: argparse.Namespace) -> int:
             "-v",
             "--board",
             build_target,
-            "chromeos-base/ec-utils",
-            "sys-boot/chromeos-bootimage",
-            "sys-boot/coreboot",
-            "sys-boot/depthcharge",
-            "chromeos-base/vboot_reference",
+            *BOARD_BUILD_PACKAGES,
         ]
         log_cmd(cmd, env=env)
-        subprocess.run(
-            cmd,
-            env=env,
-            check=True,
-        )
+        subprocess.run(cmd, env=env, check=True)
         cmd = [
             "cros_run_unit_tests",
             "--emerge-verbose",
             "--board",
             build_target,
             "--packages",
-            "sys-boot/chromeos-bootimage "
-            "sys-boot/coreboot "
-            "sys-boot/depthcharge "
-            "chromeos-base/vboot_reference",
+            " ".join(BOARD_TEST_PACKAGES),
             "--filter-only-cros-workon",
             "--no-testable-packages-ok",
         ]
