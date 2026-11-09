@@ -9,6 +9,8 @@ from collections.abc import Mapping
 import contextlib
 import io
 import os
+import pathlib
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -301,6 +303,99 @@ class FirmwareBuilderTest(unittest.TestCase):
             cpus=2,
             warn_only=True,
         )
+
+    def test_parse_and_normalize_lcov_info(self):
+        """Verify LCOV parsing, vboot resolution, and /usr/local retention."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            base_dir = root / "src/platform/depthcharge"
+            vb_file = root / "src/platform/vboot_reference/firmware/2lib/2api.c"
+            base_dir.mkdir(parents=True)
+            vb_file.parent.mkdir(parents=True)
+            (base_dir / "file.c").write_text("int x;\n", encoding="utf-8")
+            vb_file.write_text("int vb;\n", encoding="utf-8")
+            info_file = base_dir / "test.info"
+            info_file.write_text(
+                "TN:\nSF:file.c\nLF:100\nLH:80\nend_of_record\n"
+                "TN:\nSF:firmware/2lib/2api.c\nend_of_record\n"
+                "TN:\nSF:/usr/lib/gcc/x86_64/15/include/cpuid.h\n"
+                "end_of_record\n"
+                "TN:\nSF:/usr/local/google/home/dev/src/cb.c\n"
+                "end_of_record\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                firmware_builder.parse_lcov_coverage(info_file), (80, 100)
+            )
+            firmware_builder.normalize_lcov_info(
+                info_file, str(base_dir), str(root)
+            )
+            content = info_file.read_text(encoding="utf-8")
+            self.assertIn(f"SF:{(base_dir / 'file.c').resolve()}", content)
+            self.assertIn(f"SF:{vb_file.resolve()}", content)
+            self.assertNotIn("cpuid.h", content)
+            self.assertIn("/usr/local/google/home/dev/src/cb.c", content)
+
+    @mock.patch("firmware_builder._lcov_major_version", return_value=2)
+    @mock.patch("firmware_builder.subprocess.run")
+    @mock.patch("firmware_builder.log_cmd")
+    def test_merge_and_collect_ap_lcov(self, _mock_log, mock_run, mock_ver):
+        """Verify LCOV 1.x/2.x flags, baseline targets, and fail-closed run."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            i1 = tmp / "1.info"
+            i2 = tmp / "2.info"
+            i1.write_text(
+                "TN:\nSF:/a.c\nDA:1,1\nDA:2,0\nend_of_record\n",
+                encoding="utf-8",
+            )
+            i2.write_text(
+                "TN:\nSF:/a.c\nDA:2,3\nend_of_record\n",
+                encoding="utf-8",
+            )
+            out = tmp / "merged.info"
+            self.assertTrue(
+                firmware_builder.pure_python_lcov_merge([i1, i2], out)
+            )
+            self.assertIn("DA:2,3", out.read_text(encoding="utf-8"))
+
+            self.assertTrue(firmware_builder.merge_lcov_files([i1, i2], out))
+            lcov2_cmd = mock_run.call_args[0][0]
+            self.assertIn("branch_coverage=1", lcov2_cmd)
+            self.assertIn("--ignore-errors", lcov2_cmd)
+
+            mock_ver.return_value = 1
+            self.assertTrue(firmware_builder.merge_lcov_files([i1, i2], out))
+            lcov1_cmd = mock_run.call_args[0][0]
+            self.assertIn("lcov_branch_coverage=1", lcov1_cmd)
+            self.assertNotIn("--ignore-errors", lcov1_cmd)
+
+            cb_dir = tmp / "src/third_party/coreboot"
+            lp_dir = cb_dir / "payloads/libpayload"
+            for d in (cb_dir, lp_dir):
+                (d / "tests").mkdir(parents=True)
+                (d / "Makefile").write_text("# mk\n", encoding="utf-8")
+                (d / "tests/Makefile.mk").write_text("# mk\n", encoding="utf-8")
+
+            mock_run.reset_mock()
+            firmware_builder.collect_ap_lcov(tmp, tmp / "work", cpus=2)
+            cmds = [c[0][0] for c in mock_run.call_args_list]
+            cb_cmds = [c for c in cmds if str(cb_dir) in c]
+            lp_cmds = [c for c in cmds if str(lp_dir) in c]
+            self.assertEqual(
+                [c[-1] for c in cb_cmds],
+                ["unit-tests", "coverage-init", "coverage-report"],
+            )
+            self.assertTrue(all("COV_CORE_BASELINE=1" in c for c in cb_cmds))
+            self.assertEqual(
+                [c[-1] for c in lp_cmds],
+                ["unit-tests", "coverage-init", "coverage-report"],
+            )
+            self.assertTrue(all("COV_BASELINE=1" in c for c in lp_cmds))
+
+            mock_run.side_effect = subprocess.CalledProcessError(2, ["make"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                firmware_builder.collect_ap_lcov(tmp, tmp / "work", cpus=2)
 
 
 if __name__ == "__main__":

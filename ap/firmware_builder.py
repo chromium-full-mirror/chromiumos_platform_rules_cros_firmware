@@ -10,6 +10,7 @@ It gets invoked by chromite/api/controller/firmware.py.
 """
 
 import argparse
+import collections
 import glob
 import logging
 import multiprocessing
@@ -176,6 +177,296 @@ def get_sharded_targets(opts, env=None):
             )
         return targets[(shard_index - 1) :: shard_count]
     return targets
+
+
+def parse_lcov_coverage(lcov_info_path):
+    """Parses (covered_lines, total_lines) from an lcov info file."""
+    total_lines = 0
+    covered_lines = 0
+    info_path = pathlib.Path(lcov_info_path)
+    if not info_path.is_file():
+        return 0, 0
+
+    with open(info_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if line.startswith("LF:"):
+                try:
+                    total_lines += int(line[3:].strip())
+                except ValueError:
+                    pass
+            elif line.startswith("LH:"):
+                try:
+                    covered_lines += int(line[3:].strip())
+                except ValueError:
+                    pass
+    return covered_lines, total_lines
+
+
+def normalize_lcov_info(info_path, base_dir, checkout_root):
+    """Normalize SF: lines in an lcov info file to canonical checkout paths."""
+    info_file = pathlib.Path(info_path)
+    if not info_file.is_file():
+        return
+    base_path = pathlib.Path(base_dir)
+    base_abs = pathlib.Path(os.path.abspath(base_path))
+    base_real = base_path.resolve()
+    vboot_abs = (
+        pathlib.Path(
+            os.path.abspath(
+                pathlib.Path(checkout_root) / "src/platform/vboot_reference"
+            )
+        )
+        if checkout_root
+        else None
+    )
+    lines = []
+    record = []
+    drop_record = False
+    with open(info_file, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if line.startswith("SF:"):
+                src_path = line[3:].strip()
+                p = pathlib.Path(src_path)
+                resolved = (
+                    (base_path / p).resolve()
+                    if not p.is_absolute()
+                    else p.resolve()
+                )
+                try:
+                    rel = resolved.relative_to(base_real)
+                    norm = base_abs / rel
+                    if (
+                        not norm.is_file()
+                        and vboot_abs
+                        and (vboot_abs / rel).is_file()
+                    ):
+                        norm = vboot_abs / rel
+                except ValueError:
+                    norm = resolved
+                if str(norm).startswith(("/usr/include/", "/usr/lib/")):
+                    drop_record = True
+                record.append(f"SF:{norm}\n")
+            elif line.strip() == "end_of_record":
+                record.append(line)
+                if not drop_record:
+                    lines.extend(record)
+                record = []
+                drop_record = False
+            else:
+                record.append(line)
+    if record and not drop_record:
+        lines.extend(record)
+    with open(info_file, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+
+
+def pure_python_lcov_merge(info_files, output_info):
+    """Fallback merge for LCOV files when lcov binary is unavailable."""
+    records = collections.defaultdict(lambda: collections.defaultdict(int))
+    for info_file in info_files:
+        p = pathlib.Path(info_file)
+        if not p.is_file():
+            continue
+        current_sf = None
+        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("SF:"):
+                    current_sf = line[3:].strip()
+                elif line.startswith("DA:") and current_sf:
+                    parts = line[3:].split(",")
+                    if len(parts) >= 2:
+                        try:
+                            records[current_sf][int(parts[0])] += int(parts[1])
+                        except ValueError:
+                            pass
+                elif line == "end_of_record":
+                    current_sf = None
+
+    lines = []
+    for sf, da_map in sorted(records.items()):
+        lines.extend(["TN:\n", f"SF:{sf}\n"])
+        lh = 0
+        for lno, cnt in sorted(da_map.items()):
+            if cnt > 0:
+                lh += 1
+            lines.append(f"DA:{lno},{cnt}\n")
+        lines.extend([f"LF:{len(da_map)}\n", f"LH:{lh}\n", "end_of_record\n"])
+
+    output_path = pathlib.Path(output_info)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    return True
+
+
+def _lcov_major_version(lcov_bin):
+    """Returns the major version of the lcov binary, or 1 if unknown."""
+    try:
+        res = subprocess.run(
+            [lcov_bin, "--version"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        match = re.search(r"(\d+)\.\d+", res.stdout or "")
+        if match:
+            return int(match.group(1))
+    except OSError:
+        pass
+    return 1
+
+
+def merge_lcov_files(info_files, output_info, cpus=4):
+    """Merges multiple lcov .info files into output_info."""
+    del cpus
+    if not info_files:
+        return False
+    output_path = pathlib.Path(output_info)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if len(info_files) == 1:
+        output_path.write_bytes(pathlib.Path(info_files[0]).read_bytes())
+        return True
+
+    lcov_bin = "lcov"
+    lcov_major = _lcov_major_version(lcov_bin)
+    branch_rc = (
+        "branch_coverage=1" if lcov_major >= 2 else "lcov_branch_coverage=1"
+    )
+    cmd = [lcov_bin, "--rc", branch_rc]
+    if lcov_major >= 2:
+        cmd.extend(
+            ["--ignore-errors", "inconsistent,mismatch,negative,unused,empty"]
+        )
+    cmd.extend(["-o", str(output_path)])
+    for f in info_files:
+        cmd.extend(["-a", str(f)])
+    try:
+        log_cmd(cmd)
+        subprocess.run(
+            cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        return True
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return pure_python_lcov_merge(info_files, output_path)
+
+
+def collect_ap_lcov(checkout_root, work_dir, cpus=4):
+    """Run coverage builds and unit tests across AP firmware components."""
+    work_path = pathlib.Path(work_dir)
+    work_path.mkdir(parents=True, exist_ok=True)
+    out_info = work_path / "lcov.info"
+
+    coreboot_dir = checkout_root / "src/third_party/coreboot"
+    libpayload_dir = coreboot_dir / "payloads/libpayload"
+    depthcharge_dir = checkout_root / "src/platform/depthcharge"
+    vboot_dir = checkout_root / "src/platform/vboot_reference"
+    ec_include_dir = checkout_root / "src/platform/ec/include"
+    info_files = []
+
+    if (coreboot_dir / "Makefile").is_file() and (
+        coreboot_dir / "tests/Makefile.mk"
+    ).is_file():
+        cb_build = work_path / "coreboot"
+        cb_build.mkdir(parents=True, exist_ok=True)
+        for target in ("unit-tests", "coverage-init", "coverage-report"):
+            cmd = [
+                "make",
+                "-C",
+                str(coreboot_dir),
+                f"-j{cpus}",
+                f"CPUS={cpus}",
+                f"obj={cb_build}",
+                f"objutil={cb_build / 'util'}",
+                "COV=1",
+                "COV_CORE_BASELINE=1",
+            ]
+            if vboot_dir.is_dir():
+                cmd.append(f"VBOOT_SOURCE={vboot_dir}")
+            cmd.append(target)
+            log_cmd(cmd)
+            subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
+        cb_info = cb_build / "coverage" / "tests.info"
+        if cb_info.is_file():
+            normalize_lcov_info(cb_info, coreboot_dir, checkout_root)
+            info_files.append(cb_info)
+
+    if (libpayload_dir / "Makefile").is_file() and (
+        libpayload_dir / "tests/Makefile.mk"
+    ).is_file():
+        lp_build = work_path / "libpayload"
+        lp_build.mkdir(parents=True, exist_ok=True)
+        for target in ("unit-tests", "coverage-init", "coverage-report"):
+            cmd = [
+                "make",
+                "-C",
+                str(libpayload_dir),
+                f"-j{cpus}",
+                f"CPUS={cpus}",
+                f"obj={lp_build}",
+                f"objutil={lp_build / 'util'}",
+                "COV=1",
+                "COV_BASELINE=1",
+            ]
+            if vboot_dir.is_dir():
+                cmd.append(f"VBOOT_SOURCE={vboot_dir}")
+            cmd.append(target)
+            log_cmd(cmd)
+            subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
+        lp_info = lp_build / "coverage" / "tests.info"
+        if lp_info.is_file():
+            normalize_lcov_info(lp_info, libpayload_dir, checkout_root)
+            info_files.append(lp_info)
+
+    if (depthcharge_dir / "Makefile").is_file():
+        dc_build = work_path / "depthcharge"
+        dc_build.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            "make",
+            "-C",
+            str(depthcharge_dir),
+            f"-j{cpus}",
+            f"obj={dc_build}",
+            f"CB_SOURCE={coreboot_dir}",
+            f"LP_SOURCE={libpayload_dir}",
+            f"VB_SOURCE={vboot_dir}",
+            "COV=1",
+        ]
+        if ec_include_dir.is_dir():
+            cmd.append(f"EC_HEADERS={ec_include_dir}")
+        cmd.append("coverage-report")
+        log_cmd(cmd)
+        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
+        dc_info = dc_build / "coverage" / "tests.info"
+        if dc_info.is_file():
+            normalize_lcov_info(dc_info, depthcharge_dir, checkout_root)
+            info_files.append(dc_info)
+
+    if (vboot_dir / "Makefile").is_file():
+        vb_build = work_path / "vboot"
+        vb_build.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            "make",
+            "-C",
+            str(vboot_dir),
+            f"-j{cpus}",
+            f"BUILD={vb_build}",
+            "COV=1",
+            "coverage",
+        ]
+        log_cmd(cmd)
+        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
+        vb_info = vb_build / "coverage.info"
+        if vb_info.is_file():
+            normalize_lcov_info(vb_info, vboot_dir, checkout_root)
+            info_files.append(vb_info)
+
+    if not info_files:
+        print("No LCOV info files found during collection.")
+        return None
+    success = merge_lcov_files(info_files, out_info, cpus=cpus)
+    return out_info if success and out_info.is_file() else None
 
 
 def log_cmd(cmd, env=None, cwd=None):
