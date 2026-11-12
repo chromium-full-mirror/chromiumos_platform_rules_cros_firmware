@@ -7,6 +7,7 @@
 import argparse
 from collections.abc import Mapping
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import pathlib
 import subprocess
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -568,6 +570,164 @@ class FirmwareBuilderTest(unittest.TestCase):
                     ),
                     1,
                 )
+
+    def test_log_cmd_quotes_cwd_env_and_args(self):
+        """Verify log_cmd emits a single quoted line including cwd spaces."""
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            firmware_builder.log_cmd(
+                ["echo", "a b"], env={"K": "v 1"}, cwd="/tmp/dir name"
+            )
+        self.assertEqual(
+            buf.getvalue(), "cd '/tmp/dir name'; env K='v 1' echo 'a b'\n"
+        )
+
+    def test_file_lock_contention_cloexec_and_nofollow(self):
+        """Verify file_lock flock, FD_CLOEXEC, unlock, and O_NOFOLLOW."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            lock_path = tmp / "setup_board.lock"
+            opened_flags = []
+            orig_open = os.open
+
+            def spy_open(path, flags, mode=0o777):
+                fd = orig_open(path, flags, mode)
+                opened_flags.append(fcntl.fcntl(fd, fcntl.F_GETFD))
+                return fd
+
+            with mock.patch("firmware_builder.os.open", side_effect=spy_open):
+                with firmware_builder.file_lock(str(lock_path)):
+                    with open(lock_path, "r+", encoding="utf-8") as probe:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(
+                                probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                            )
+            self.assertTrue(opened_flags[0] & fcntl.FD_CLOEXEC)
+
+            with self.assertRaises(RuntimeError):
+                with firmware_builder.file_lock(str(lock_path)):
+                    raise RuntimeError("boom")
+            with open(lock_path, "r+", encoding="utf-8") as probe:
+                fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+
+            sym = tmp / "sym.lock"
+            sym.symlink_to(lock_path)
+            with self.assertRaises(OSError):
+                with firmware_builder.file_lock(str(sym)):
+                    pass
+
+    def test_build_locks_setup_board_and_caps_preset_makeopts(self):
+        """Verify build() locks setup_board and overrides preset MAKEOPTS."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lock_path = os.path.join(tmpdir, "build.lock")
+            barrier = threading.Barrier(2, timeout=5)
+
+            def fake_run(cmd, **kwargs):
+                if cmd[0] == "setup_board":
+                    with open(lock_path, "r+", encoding="utf-8") as probe:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(
+                                probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                            )
+                    return subprocess.CompletedProcess(cmd, 0)
+                self.assertEqual(kwargs["env"]["MAKEOPTS"], "-j2")
+                barrier.wait()
+                if "--build-target=skyrim" in cmd:
+                    raise subprocess.CalledProcessError(1, cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            opts = argparse.Namespace(firmware_targets="brya,skyrim", cpus=4)
+            with (
+                mock.patch.dict(os.environ, {"MAKEOPTS": "-j32"}, clear=False),
+                mock.patch("firmware_builder.SETUP_BOARD_LOCK_FILE", lock_path),
+            ):
+                with mock.patch("firmware_builder.subprocess.run", fake_run):
+                    self.assertEqual(firmware_builder.build(opts), 1)
+                with mock.patch("firmware_builder.subprocess.run") as mock_ok:
+                    opts0 = argparse.Namespace(firmware_targets="brya", cpus=0)
+                    self.assertEqual(firmware_builder.build(opts0), 0)
+                    self.assertEqual(
+                        mock_ok.call_args[1]["env"]["MAKEOPTS"], "-j1"
+                    )
+
+    def test_test_pipelines_locked_build_packages_and_parallel_tests(self):
+        """Verify test() locks build-packages and runs unit tests parallel."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lock_path = os.path.join(tmpdir, "test.lock")
+            barrier = threading.Barrier(2, timeout=5)
+
+            def fake_run(cmd, **kwargs):
+                if cmd[:2] == ["cros", "build-packages"]:
+                    with open(lock_path, "r+", encoding="utf-8") as probe:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(
+                                probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                            )
+                    self.assertIn("-j2", cmd)
+                    self.assertIn("--no-withrevdeps", cmd)
+                    self.assertIn("--no-eclean", cmd)
+                    self.assertNotIn("--no-workon", cmd)
+                    self.assertEqual(
+                        "--skip-setup-board" in cmd, "atria" in cmd
+                    )
+                    self.assertEqual(kwargs["env"]["MAKEOPTS"], "-j2")
+                    self.assertEqual(
+                        kwargs["env"]["CROS_CLEAN_OUTDATED_PKGS"], "0"
+                    )
+                elif cmd[0] == "cros_run_unit_tests" and "--board" in cmd:
+                    self.assertIn("-j2", cmd)
+                    barrier.wait()
+                return subprocess.CompletedProcess(cmd, 0)
+
+            opts = argparse.Namespace(firmware_targets="atria,bluey", cpus="4")
+            with (
+                mock.patch.dict(os.environ, {"MAKEOPTS": "-j32"}, clear=False),
+                mock.patch("firmware_builder.SETUP_BOARD_LOCK_FILE", lock_path),
+                mock.patch("firmware_builder.subprocess.run", fake_run),
+                mock.patch(
+                    "firmware_builder.os.path.isdir",
+                    side_effect=lambda path: path == "/build/atria",
+                ),
+                mock.patch(
+                    "firmware_builder.ui_rointerop.run_ui_rointerop_tests",
+                    return_value=0,
+                ) as mock_ui_rointerop,
+            ):
+                self.assertEqual(firmware_builder.test(opts), 0)
+            mock_ui_rointerop.assert_called_once_with(
+                firmware_targets=["atria", "bluey"],
+                checkout_root=firmware_builder.ROOT_DIR,
+                cpus=4,
+                warn_only=True,
+            )
+
+    def test_test_build_packages_failure_releases_lock(self):
+        """Verify failed build-packages unlocks so other targets complete."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lock_path = os.path.join(tmpdir, "fail.lock")
+            tested_boards = []
+
+            def fake_run(cmd, **kwargs):
+                del kwargs
+                if cmd[:2] == ["cros", "build-packages"] and "brya" in cmd:
+                    raise subprocess.CalledProcessError(1, cmd)
+                if cmd[0] == "cros_run_unit_tests" and "--board" in cmd:
+                    tested_boards.append(cmd[cmd.index("--board") + 1])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            opts = argparse.Namespace(firmware_targets="brya,skyrim", cpus=2)
+            with (
+                mock.patch("firmware_builder.SETUP_BOARD_LOCK_FILE", lock_path),
+                mock.patch("firmware_builder.subprocess.run", fake_run),
+                mock.patch(
+                    "firmware_builder.ui_rointerop.run_ui_rointerop_tests",
+                    return_value=0,
+                ) as mock_ui_rointerop,
+            ):
+                self.assertEqual(firmware_builder.test(opts), 1)
+            self.assertEqual(tested_boards, ["skyrim"])
+            mock_ui_rointerop.assert_not_called()
 
 
 if __name__ == "__main__":

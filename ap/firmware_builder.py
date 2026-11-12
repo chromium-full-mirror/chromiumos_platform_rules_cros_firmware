@@ -11,7 +11,9 @@ It gets invoked by chromite/api/controller/firmware.py.
 
 import argparse
 import collections
+import concurrent.futures
 import contextlib
+import fcntl
 import glob
 import json
 import logging
@@ -40,6 +42,9 @@ from chromite.service import artifacts
 
 DEFAULT_BUNDLE_DIRECTORY = "/tmp/artifact_bundles"
 DEFAULT_BUNDLE_METADATA_FILE = "/tmp/artifact_bundle_metadata"
+SETUP_BOARD_LOCK_FILE = os.path.join(
+    tempfile.gettempdir(), f"setup_board_{os.getuid()}.lock"
+)
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parents[4]
 
@@ -49,6 +54,36 @@ IMAGE_CONFIG_KINDS = (
     "depthcharge",
     "libpayload",
 )
+
+
+@contextlib.contextmanager
+def file_lock(lock_file_path=None):
+    """Acquire an exclusive advisory file lock on lock_file_path."""
+    if lock_file_path is None:
+        lock_file_path = SETUP_BOARD_LOCK_FILE
+    fd = os.open(
+        lock_file_path,
+        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+    )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _parallel_worker_config(opts, num_targets, env):
+    """Return (max_workers, jobs_per_board, worker_env) for parallel runs."""
+    cpus = _get_cpu_count(opts)
+    max_workers = min(num_targets, cpus)
+    jobs_per_board = max(1, cpus // max_workers)
+    worker_env = env.copy()
+    worker_env["MAKEOPTS"] = f"-j{jobs_per_board}"
+    return max_workers, jobs_per_board, worker_env
 
 
 def _get_cpu_count(opts):
@@ -73,39 +108,37 @@ def build(_opts):
     env = get_build_env(_opts)
 
     firmware_targets = get_sharded_targets(_opts, env)
+    if not firmware_targets:
+        return 0
 
     for build_target in firmware_targets:
-        cmd = [
-            "setup_board",
-            "-b",
-            build_target,
-            "--force",
-        ]
-        log_cmd(cmd, env=env)
-        subprocess.run(
-            cmd,
-            env=env,
-            check=True,
-        )
+        with file_lock():
+            cmd = ["setup_board", "-b", build_target, "--force"]
+            log_cmd(cmd, env=env)
+            subprocess.run(cmd, env=env, check=True, stdin=subprocess.DEVNULL)
 
-    failed_targets = []
-    for build_target in firmware_targets:
-        cmd = [
-            "cros",
-            "ap",
-            "build",
-            f"--build-target={build_target}",
-        ]
-        log_cmd(cmd, env=env)
+    max_workers, _, worker_env = _parallel_worker_config(
+        _opts, len(firmware_targets), env
+    )
+
+    def _build_target(build_target):
+        cmd = ["cros", "ap", "build", f"--build-target={build_target}"]
+        log_cmd(cmd, env=worker_env)
         try:
             subprocess.run(
-                cmd,
-                env=env,
-                check=True,
+                cmd, env=worker_env, check=True, stdin=subprocess.DEVNULL
             )
+            return True
         except subprocess.CalledProcessError as e:
             print(e)
-            failed_targets.append(build_target)
+            return False
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max_workers
+    ) as executor:
+        results = list(executor.map(_build_target, firmware_targets))
+
+    failed_targets = [t for t, ok in zip(firmware_targets, results) if not ok]
     if failed_targets:
         print(f"Some targets failed: {failed_targets}")
         return 1
@@ -637,16 +670,16 @@ def merge_shards(opts):
 
 def log_cmd(cmd, env=None, cwd=None):
     """Log subprocess command."""
+    parts = []
     if cwd:
-        print(f"cd {cwd};", end=" ")
+        parts.append(f"cd {shlex.quote(str(cwd))};")
     if env is not None:
-        print("env", end=" ")
-        [  # pylint:disable=expression-not-assigned
-            print(key + "=" + shlex.quote(str(value)), end=" ")
-            for key, value in env.items()
-        ]
-    print(" ".join(shlex.quote(str(x)) for x in cmd))
-    sys.stdout.flush()
+        parts.append("env")
+        parts.extend(
+            f"{key}={shlex.quote(str(value))}" for key, value in env.items()
+        )
+    parts.append(" ".join(shlex.quote(str(x)) for x in cmd))
+    print(" ".join(parts), flush=True)
 
 
 def get_version():
@@ -702,29 +735,60 @@ def test(opts: argparse.Namespace) -> int:
         subprocess.run(host_cmd, check=True, env=env, stdin=subprocess.DEVNULL)
     if not firmware_targets:
         return 0
-    for build_target in firmware_targets:
-        cmd = [
-            "cros",
-            "build-packages",
-            "-v",
-            "--board",
-            build_target,
-            *BOARD_BUILD_PACKAGES,
-        ]
-        log_cmd(cmd, env=env)
-        subprocess.run(cmd, env=env, check=True)
-        cmd = [
-            "cros_run_unit_tests",
-            "--emerge-verbose",
-            "--board",
-            build_target,
-            "--packages",
-            " ".join(BOARD_TEST_PACKAGES),
-            "--filter-only-cros-workon",
-            "--no-testable-packages-ok",
-        ]
-        log_cmd(cmd, env=env)
-        subprocess.run(cmd, check=True, env=env, stdin=subprocess.DEVNULL)
+    max_workers, jobs_per_board, worker_env = _parallel_worker_config(
+        opts, len(firmware_targets), env
+    )
+    worker_env.setdefault("CROS_CLEAN_OUTDATED_PKGS", "0")
+
+    def _test_target(build_target):
+        try:
+            cmd = [
+                "cros",
+                "build-packages",
+                "-v",
+                "--board",
+                build_target,
+                f"-j{jobs_per_board}",
+                "--no-withrevdeps",
+                "--no-eclean",
+            ]
+            if os.path.isdir(f"/build/{build_target}"):
+                cmd.append("--skip-setup-board")
+            cmd.extend(BOARD_BUILD_PACKAGES)
+            with file_lock():
+                log_cmd(cmd, env=worker_env)
+                subprocess.run(
+                    cmd, env=worker_env, check=True, stdin=subprocess.DEVNULL
+                )
+            test_cmd = [
+                "cros_run_unit_tests",
+                "--emerge-verbose",
+                f"-j{jobs_per_board}",
+                "--board",
+                build_target,
+                "--packages",
+                " ".join(BOARD_TEST_PACKAGES),
+                "--filter-only-cros-workon",
+                "--no-testable-packages-ok",
+            ]
+            log_cmd(test_cmd, env=worker_env)
+            subprocess.run(
+                test_cmd, check=True, env=worker_env, stdin=subprocess.DEVNULL
+            )
+            return True
+        except subprocess.CalledProcessError as e:
+            print(f"Tests failed for {build_target}: {e}")
+            return False
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max_workers
+    ) as executor:
+        results = list(executor.map(_test_target, firmware_targets))
+
+    failed_targets = [t for t, ok in zip(firmware_targets, results) if not ok]
+    if failed_targets:
+        print(f"Some targets failed tests: {failed_targets}")
+        return 1
     return ui_rointerop.run_ui_rointerop_tests(
         firmware_targets=firmware_targets,
         checkout_root=ROOT_DIR,
