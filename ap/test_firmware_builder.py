@@ -729,6 +729,218 @@ class FirmwareBuilderTest(unittest.TestCase):
             self.assertEqual(tested_boards, ["skyrim"])
             mock_ui_rointerop.assert_not_called()
 
+    def test_collect_ap_lcov_all_components_and_empty_checkout(self):
+        """Verify collect_ap_lcov merges all 4 components and empty trees."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            self.assertIsNone(
+                firmware_builder.collect_ap_lcov(
+                    tmp / "empty", tmp / "empty_work", cpus=2
+                )
+            )
+
+            root = tmp / "checkout"
+            work = tmp / "work"
+            cb_dir = root / "src/third_party/coreboot"
+            lp_dir = cb_dir / "payloads/libpayload"
+            dc_dir = root / "src/platform/depthcharge"
+            vb_dir = root / "src/platform/vboot_reference"
+            ec_inc = root / "src/platform/ec/include"
+            for comp_dir in (cb_dir, lp_dir, dc_dir, vb_dir):
+                comp_dir.mkdir(parents=True)
+                (comp_dir / "Makefile").write_text("# mk\n", encoding="utf-8")
+                (comp_dir / "src.c").write_text("int x;\n", encoding="utf-8")
+            for test_parent in (cb_dir, lp_dir):
+                (test_parent / "tests").mkdir()
+                (test_parent / "tests/Makefile.mk").write_text(
+                    "# mk\n", encoding="utf-8"
+                )
+            ec_inc.mkdir(parents=True)
+
+            lcov_sample = "TN:\nSF:src.c\nDA:1,2\nLF:1\nLH:1\nend_of_record\n"
+
+            def fake_make(cmd, **kwargs):
+                del kwargs
+                if cmd[0] == "lcov":
+                    raise FileNotFoundError()
+                target = cmd[-1]
+                src_arg = cmd[2]
+                if src_arg == str(vb_dir) and target == "coverage":
+                    out = work / "vboot/coverage.info"
+                elif src_arg == str(dc_dir) and target == "coverage-report":
+                    self.assertIn(f"EC_HEADERS={ec_inc}", cmd)
+                    out = work / "depthcharge/coverage/tests.info"
+                elif src_arg == str(lp_dir) and target == "coverage-report":
+                    out = work / "libpayload/coverage/tests.info"
+                elif src_arg == str(cb_dir) and target == "coverage-report":
+                    out = work / "coreboot/coverage/tests.info"
+                else:
+                    return subprocess.CompletedProcess(cmd, 0)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(lcov_sample, encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch("firmware_builder.log_cmd"),
+                mock.patch("firmware_builder.subprocess.run", fake_make),
+            ):
+                merged = firmware_builder.collect_ap_lcov(root, work, cpus=2)
+            self.assertEqual(merged, work / "lcov.info")
+            self.assertEqual(
+                firmware_builder.parse_lcov_coverage(merged), (4, 4)
+            )
+
+    def test_bundle_packages_tarballs_logs_and_configs(self):
+        """Verify bundle packs firmware, per-model images, logs, and configs."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            bundle_dir = tmp / "out_bundle"
+            meta_file = tmp / "meta.json"
+            fw_dir = tmp / "build/brya/firmware"
+            fw_dir.mkdir(parents=True)
+            (fw_dir / "image-karis.bin").write_bytes(b"rom")
+            (fw_dir / "image-karis.serial.bin").write_bytes(b"serial")
+            (fw_dir / "image-karis.coreboot.config").write_text(
+                "CONFIG_BOARD=y\n", encoding="utf-8"
+            )
+            (fw_dir / "private-directories").write_text("x", encoding="utf-8")
+
+            real_path = pathlib.Path
+            tar_cmds = []
+
+            def fake_path(*args):
+                if args == ("/build",):
+                    return tmp / "build"
+                return real_path(*args)
+
+            def fake_run(cmd, **kwargs):
+                tar_cmds.append((cmd, kwargs.get("cwd")))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            opts = argparse.Namespace(
+                firmware_targets="brya",
+                output_dir=str(bundle_dir),
+                metadata=str(meta_file),
+                bcs_version="",
+            )
+            with (
+                mock.patch(
+                    "firmware_builder.pathlib.Path", side_effect=fake_path
+                ),
+                mock.patch("firmware_builder.subprocess.run", fake_run),
+                mock.patch("firmware_builder.log_cmd"),
+                mock.patch(
+                    "firmware_builder.repository_prep.find_checkout",
+                    return_value=tmp,
+                ),
+                mock.patch(
+                    "firmware_builder.chromeos_version.VersionInfo.from_repo",
+                    return_value=mock.Mock(
+                        VersionString=mock.Mock(return_value="16000.1.0")
+                    ),
+                ),
+                mock.patch("firmware_builder.chroot_lib.Chroot"),
+                mock.patch("firmware_builder.sysroot_lib.Sysroot"),
+                mock.patch(
+                    "firmware_builder.artifacts.BundleEBuildLogsTarball",
+                    return_value="ebuild_logs.tar.xz",
+                ),
+            ):
+                self.assertEqual(firmware_builder.bundle(opts), 0)
+
+            self.assertEqual(len(tar_cmds), 2)
+            self.assertNotIn(real_path("private-directories"), tar_cmds[0][0])
+            self.assertTrue(
+                (bundle_dir / "configs/karis/coreboot.config").is_file()
+            )
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            names = [obj["fileName"] for obj in meta["objects"]]
+            self.assertEqual(
+                names,
+                [
+                    "brya/firmware_from_source.tar.bz2",
+                    "brya/ebuild_logs.tar.xz",
+                    "karis.16000.1.0.tar.bz2",
+                    "configs/karis/coreboot.config",
+                ],
+            )
+
+            # Verify log-helper failure does not abort unversioned bundling.
+            with (
+                mock.patch(
+                    "firmware_builder.pathlib.Path", side_effect=fake_path
+                ),
+                mock.patch("firmware_builder.subprocess.run", fake_run),
+                mock.patch("firmware_builder.log_cmd"),
+                mock.patch("firmware_builder.get_version", return_value=None),
+                mock.patch(
+                    "firmware_builder.chroot_lib.Chroot",
+                    side_effect=RuntimeError("no chroot"),
+                ),
+            ):
+                self.assertEqual(firmware_builder.bundle(opts), 0)
+            meta_unver = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertIn(
+                "karis.tar.bz2",
+                [obj["fileName"] for obj in meta_unver["objects"]],
+            )
+
+    def test_main_dispatch_and_checkout_preparation(self):
+        """Verify main() handles missing func, bundle, and build paths."""
+        with (
+            mock.patch(
+                "firmware_builder.parse_args",
+                return_value=argparse.Namespace(),
+            ),
+            mock.patch("sys.stdout", io.StringIO()),
+        ):
+            self.assertEqual(firmware_builder.main(["build"]), -1)
+
+        bundle_fn = mock.Mock(__name__="bundle", return_value=0)
+        with (
+            mock.patch(
+                "firmware_builder.parse_args",
+                return_value=argparse.Namespace(func=bundle_fn),
+            ),
+            mock.patch(
+                "firmware_builder.repository_prep.find_checkout"
+            ) as mock_find,
+        ):
+            self.assertEqual(firmware_builder.main(["bundle"]), 0)
+            bundle_fn.assert_called_once()
+            mock_find.assert_not_called()
+
+        build_fn = mock.Mock(__name__="build", return_value=0)
+        with (
+            mock.patch(
+                "firmware_builder.parse_args",
+                return_value=argparse.Namespace(func=build_fn),
+            ),
+            mock.patch(
+                "firmware_builder.repository_prep.find_checkout",
+                side_effect=FileNotFoundError,
+            ),
+        ):
+            self.assertEqual(firmware_builder.main(["build"]), 0)
+            self.assertEqual(build_fn.call_count, 1)
+
+        with (
+            mock.patch(
+                "firmware_builder.parse_args",
+                return_value=argparse.Namespace(func=build_fn),
+            ),
+            mock.patch(
+                "firmware_builder.repository_prep.find_checkout",
+                return_value=pathlib.Path("/tmp"),
+            ),
+            mock.patch(
+                "firmware_builder.repository_prep.prepared_workspace"
+            ) as mock_prep,
+        ):
+            self.assertEqual(firmware_builder.main(["build"]), 0)
+            mock_prep.assert_called_once()
+            self.assertEqual(build_fn.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
