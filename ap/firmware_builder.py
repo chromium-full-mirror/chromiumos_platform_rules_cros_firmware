@@ -24,6 +24,7 @@ import sys
 # pylint: disable=import-error
 from google.protobuf import json_format
 import repository_prep
+import ui_rointerop
 
 # pylint: disable=wrong-import-order
 from chromite.api.gen_sdk.chromite.api import firmware_pb2
@@ -36,7 +37,7 @@ from chromite.service import artifacts
 DEFAULT_BUNDLE_DIRECTORY = "/tmp/artifact_bundles"
 DEFAULT_BUNDLE_METADATA_FILE = "/tmp/artifact_bundle_metadata"
 
-ROOT_DIR = pathlib.Path(__file__).parent.parent.parent.parent.parent.resolve()
+ROOT_DIR = pathlib.Path(__file__).resolve().parents[4]
 
 # The config files that chromeos-bootimage installs alongside image-<model>.bin.
 IMAGE_CONFIG_KINDS = (
@@ -120,9 +121,26 @@ def get_version():
     return None
 
 
-def test(_opts):
-    """Runs all of the unit tests for AP firmware."""
-    return 0
+def test(opts: argparse.Namespace) -> int:
+    """Runs all of the unit tests for AP firmware.
+
+    Args:
+        opts: Parsed command-line arguments from ``parse_args``.
+
+    Returns:
+        Exit status code (``0`` on success).
+    """
+    firmware_targets = [
+        target.strip()
+        for target in opts.firmware_targets.split(",")
+        if target.strip()
+    ]
+    return ui_rointerop.run_ui_rointerop_tests(
+        firmware_targets=firmware_targets,
+        checkout_root=ROOT_DIR,
+        cpus=int(opts.cpus),
+        warn_only=True,
+    )
 
 
 def get_bundle_dir(opts):
@@ -396,6 +414,7 @@ def main(args):
     if getattr(opts.func, "__name__", "") == "bundle":
         return opts.func(opts)
 
+    logging.basicConfig(level=logging.INFO)
     try:
         repository_prep.find_checkout()
     except FileNotFoundError:
@@ -403,7 +422,6 @@ def main(args):
 
     # AP builds invoke Portage cros-workon against the host checkout in-place;
     # prepared_workspace omits ec_dir so CodebasePreparer restores on exit.
-    logging.basicConfig(level=logging.INFO)
     with repository_prep.prepared_workspace(opts):
         return opts.func(opts)
 
