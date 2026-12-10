@@ -55,7 +55,13 @@ def build(_opts):
     """
     env = os.environ.copy()
     if _opts.avb_enabled:
-        env["USE"] = "avb"
+        use_flags = [
+            flag
+            for flag in env.get("USE", "").split()
+            if flag not in ("avb", "-avb")
+        ]
+        use_flags.append("avb")
+        env["USE"] = " ".join(use_flags)
 
     firmware_targets = _opts.firmware_targets.split(",")
 
