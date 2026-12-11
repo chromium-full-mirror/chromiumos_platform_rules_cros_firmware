@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 import dataclasses
 import io
 import pathlib
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -16,6 +17,40 @@ import unittest
 from unittest import mock
 
 import ui_rointerop
+
+
+_TEST_CBAR_HEADER_STRUCT = struct.Struct("<4sIII")
+_TEST_CBAR_DENTRY_STRUCT = struct.Struct("<32sII")
+
+
+def _build_cbar_archive(entries: Sequence[tuple[str, bytes]]) -> bytes:
+    """Serializes a Depthcharge CBAR binary archive for unit tests.
+
+    Args:
+        entries: Sequence of ``(member_name, payload)`` pairs to pack.
+
+    Returns:
+        Valid little-endian CBAR archive bytes.
+    """
+    entry_count = len(entries)
+    first_data_offset = (
+        _TEST_CBAR_HEADER_STRUCT.size
+        + entry_count * _TEST_CBAR_DENTRY_STRUCT.size
+    )
+    dentries = bytearray()
+    payload_bytes = bytearray()
+    current_offset = first_data_offset
+    for member_name, payload in entries:
+        dentries.extend(
+            _TEST_CBAR_DENTRY_STRUCT.pack(
+                member_name.encode("ascii"), current_offset, len(payload)
+            )
+        )
+        payload_bytes.extend(payload)
+        current_offset += len(payload)
+    total_size = first_data_offset + len(payload_bytes)
+    header = _TEST_CBAR_HEADER_STRUCT.pack(b"CBAR", 0, total_size, entry_count)
+    return bytes(header + dentries + payload_bytes)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -340,6 +375,65 @@ class UiRointeropTest(unittest.TestCase):
         self.assertIn(
             "Unexpected validation error: boom", "\n".join(captured_logs.output)
         )
+
+    def test_given_valid_cbar_when_unpacked_then_writes_member_files(
+        self,
+    ) -> None:
+        exact_max_name = "a" * 28 + ".bmp"
+        archive_bytes = _build_cbar_archive(
+            (("title.bmp", b"BM1234"), (exact_max_name, b"BM5678"))
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = pathlib.Path(temporary_directory)
+            archive_path = root / "locale_en.bin"
+            archive_path.write_bytes(archive_bytes)
+            destination_directory = root / "locale" / "ro" / "en"
+
+            unpacked_names = ui_rointerop.unpack_cbar_archive(
+                archive_path, destination_directory
+            )
+
+            self.assertEqual(unpacked_names, ("title.bmp", exact_max_name))
+            self.assertEqual(
+                (destination_directory / "title.bmp").read_bytes(), b"BM1234"
+            )
+            self.assertEqual(
+                (destination_directory / exact_max_name).read_bytes(), b"BM5678"
+            )
+
+    def test_given_invalid_cbar_when_unpacked_then_raises_without_writing(
+        self,
+    ) -> None:
+        duplicate_bytes = _build_cbar_archive(
+            (("title.bmp", b"BM1"), ("title.bmp", b"BM2"))
+        )
+        unsafe_bytes = _build_cbar_archive((("../escape.bmp", b"BM00"),))
+        reserved_bytes = _build_cbar_archive((("locales", b"en,0\n"),))
+        bad_offset_header = _TEST_CBAR_HEADER_STRUCT.pack(b"CBAR", 0, 56, 1)
+        bad_offset_bytes = bad_offset_header + _TEST_CBAR_DENTRY_STRUCT.pack(
+            b"title.bmp", 100, 4
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = pathlib.Path(temporary_directory)
+            cases = (
+                ("bad_magic.bin", b"BAD!" + b"\x00" * 16, "invalid CBAR"),
+                ("duplicate.bin", duplicate_bytes, "duplicate entry name"),
+                ("unsafe.bin", unsafe_bytes, "unsafe entry name"),
+                ("reserved.bin", reserved_bytes, "unsafe entry name"),
+                ("bounds.bin", bad_offset_bytes, "invalid offset/size"),
+            )
+            for filename, payload, expected_pattern in cases:
+                with self.subTest(filename=filename):
+                    archive_path = root / filename
+                    archive_path.write_bytes(payload)
+                    output_directory = root / f"output_{filename}"
+                    with self.assertRaisesRegex(ValueError, expected_pattern):
+                        ui_rointerop.unpack_cbar_archive(
+                            archive_path,
+                            output_directory,
+                            disallowed_names=frozenset({"locales"}),
+                        )
+                    self.assertFalse(output_directory.exists())
 
 
 if __name__ == "__main__":

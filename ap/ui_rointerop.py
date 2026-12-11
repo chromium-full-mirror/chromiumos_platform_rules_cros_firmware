@@ -4,7 +4,7 @@
 
 """Runs Depthcharge host RO/RW UI asset validation for built AP images."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from concurrent import futures
 import dataclasses
 import hashlib
@@ -12,6 +12,7 @@ import logging
 import lzma
 import pathlib
 import shutil
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -27,6 +28,15 @@ _RW_LOCALE_PREFIX = "rw_locale_"
 _CBFS_ARCHIVE_SUFFIX = ".bin"
 _RO_CBFS_REGION = "COREBOOT"
 _RW_CBFS_REGION = "FW_MAIN_A"
+
+# Depthcharge CBAR binary layout from libpayload/include/archive.h:
+# 16-byte directory header (4-byte magic "CBAR", uint32 version=0, uint32 total
+# size, uint32 entry count) followed by count * 40-byte dentries (32-byte name,
+# uint32 offset, uint32 size).
+_CBAR_MAGIC = b"CBAR"
+_CBAR_VERSION = 0
+_CBAR_HEADER_STRUCT = struct.Struct("<4sIII")
+_CBAR_DENTRY_STRUCT = struct.Struct("<32sII")
 _EXCLUDED_IMAGE_SUFFIXES = (
     ".serial.bin",
     ".dev.bin",
@@ -189,6 +199,22 @@ def _unpack_ap_image_from_tarball(
     return destination_path
 
 
+def _is_safe_archive_member_name(name: str) -> bool:
+    """Checks whether an archive entry or locale name is a single safe segment.
+
+    Args:
+        name: Filename or locale code to validate.
+
+    Returns:
+        True when ``name`` is non-empty and contains no path traversal tokens.
+    """
+    if not name or name in {".", ".."}:
+        return False
+    return (
+        "/" not in name and "\\" not in name and pathlib.Path(name).name == name
+    )
+
+
 def _is_safe_cbfs_filename(name: str, rw_only: bool) -> bool:
     """Checks whether a CBFS entry name is a safe UI asset filename.
 
@@ -199,21 +225,180 @@ def _is_safe_cbfs_filename(name: str, rw_only: bool) -> bool:
     Returns:
         True when ``name`` has no path separators and matches a UI asset.
     """
-    if (
-        not name
-        or "/" in name
-        or "\\" in name
-        or pathlib.Path(name).name != name
-    ):
+    if not _is_safe_archive_member_name(name):
         return False
-    if rw_only:
-        return name.startswith(_RW_LOCALE_PREFIX) and name.endswith(
-            _CBFS_ARCHIVE_SUFFIX
-        )
-    return name in _RO_STATIC_CBFS_FILES or (
-        name.startswith(_RO_LOCALE_PREFIX)
-        and name.endswith(_CBFS_ARCHIVE_SUFFIX)
+    if not rw_only and name in _RO_STATIC_CBFS_FILES:
+        return True
+    prefix = _RW_LOCALE_PREFIX if rw_only else _RO_LOCALE_PREFIX
+    if not (name.startswith(prefix) and name.endswith(_CBFS_ARCHIVE_SUFFIX)):
+        return False
+    locale_code = name.removeprefix(prefix).removesuffix(_CBFS_ARCHIVE_SUFFIX)
+    return _is_safe_archive_member_name(locale_code)
+
+
+@dataclasses.dataclass(frozen=True)
+class _CbarHeader:
+    """Validated CBAR binary archive header metadata.
+
+    Attributes:
+        total_size: Total archive size in bytes declared in the header.
+        entry_count: Number of directory entries in the archive.
+        first_data_offset: Byte offset where member payloads begin.
+    """
+
+    total_size: int
+    entry_count: int
+    first_data_offset: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _CbarEntry:
+    """Validated CBAR member directory entry.
+
+    Attributes:
+        name: Safe member filename decoded from the 32-byte dentry slot.
+        offset: Payload byte offset from the start of the archive.
+        size: Payload length in bytes.
+    """
+
+    name: str
+    offset: int
+    size: int
+
+
+def _parse_cbar_header(archive_bytes: bytes, archive_name: str) -> _CbarHeader:
+    """Validates and parses a Depthcharge CBAR binary archive header.
+
+    Args:
+        archive_bytes: Complete raw bytes of the CBAR archive.
+        archive_name: Filename used in validation error messages.
+
+    Returns:
+        Validated ``_CbarHeader`` metadata.
+
+    Raises:
+        ValueError: If header size, magic, version, or entry count is invalid.
+    """
+    if len(archive_bytes) < _CBAR_HEADER_STRUCT.size:
+        raise ValueError(f"{archive_name}: truncated CBAR header")
+    magic, version, total_size, entry_count = _CBAR_HEADER_STRUCT.unpack_from(
+        archive_bytes, 0
     )
+    if magic != _CBAR_MAGIC or version != _CBAR_VERSION:
+        raise ValueError(
+            f"{archive_name}: invalid CBAR header "
+            f"(magic={magic!r}, version={version})"
+        )
+    if total_size != len(archive_bytes):
+        raise ValueError(
+            f"{archive_name}: header size {total_size} != file size "
+            f"{len(archive_bytes)}"
+        )
+    first_data_offset = (
+        _CBAR_HEADER_STRUCT.size + entry_count * _CBAR_DENTRY_STRUCT.size
+    )
+    if first_data_offset > total_size:
+        raise ValueError(
+            f"{archive_name}: invalid CBAR entry count {entry_count}"
+        )
+    return _CbarHeader(
+        total_size=total_size,
+        entry_count=entry_count,
+        first_data_offset=first_data_offset,
+    )
+
+
+def _parse_cbar_entries(
+    archive_bytes: bytes,
+    archive_name: str,
+    header: _CbarHeader,
+    disallowed_names: Set[str],
+) -> tuple[_CbarEntry, ...]:
+    """Validates and parses all directory entries in a CBAR archive.
+
+    Args:
+        archive_bytes: Complete raw bytes of the CBAR archive.
+        archive_name: Filename used in validation error messages.
+        header: Validated archive header metadata.
+        disallowed_names: Entry names rejected to avoid colliding with sibling
+            directories or metadata files.
+
+    Returns:
+        Tuple of validated ``_CbarEntry`` records.
+
+    Raises:
+        ValueError: If entry names, uniqueness, or payload bounds fail checks.
+    """
+    entries: list[_CbarEntry] = []
+    seen_names: set[str] = set()
+    for index in range(header.entry_count):
+        dentry_offset = (
+            _CBAR_HEADER_STRUCT.size + index * _CBAR_DENTRY_STRUCT.size
+        )
+        raw_name, entry_offset, entry_size = _CBAR_DENTRY_STRUCT.unpack_from(
+            archive_bytes, dentry_offset
+        )
+        try:
+            member_name = raw_name.split(b"\x00", maxsplit=1)[0].decode("ascii")
+        except UnicodeDecodeError as error:
+            raise ValueError(
+                f"{archive_name}: non-ASCII entry name at index {index}"
+            ) from error
+        if (
+            not _is_safe_archive_member_name(member_name)
+            or member_name in disallowed_names
+        ):
+            raise ValueError(
+                f"{archive_name}: unsafe entry name {member_name!r}"
+            )
+        if member_name in seen_names:
+            raise ValueError(
+                f"{archive_name}: duplicate entry name {member_name!r}"
+            )
+        if (
+            entry_offset < header.first_data_offset
+            or entry_offset > header.total_size
+            or entry_offset + entry_size > header.total_size
+        ):
+            raise ValueError(
+                f"{archive_name}: invalid offset/size for {member_name!r}"
+            )
+        seen_names.add(member_name)
+        entries.append(
+            _CbarEntry(name=member_name, offset=entry_offset, size=entry_size)
+        )
+    return tuple(entries)
+
+
+def unpack_cbar_archive(
+    archive_path: pathlib.Path,
+    destination_directory: pathlib.Path,
+    disallowed_names: Set[str] = frozenset(),
+) -> tuple[str, ...]:
+    """Unpacks a Depthcharge CBAR archive into loose bitmap files.
+
+    Args:
+        archive_path: Path to the extracted CBAR ``.bin`` archive.
+        destination_directory: Output directory for unpacked bitmap files.
+        disallowed_names: Entry names rejected before writing any output files.
+
+    Returns:
+        Tuple of unpacked entry filenames.
+
+    Raises:
+        ValueError: If the CBAR header, bounds, or entry filenames are invalid.
+    """
+    archive_bytes = archive_path.read_bytes()
+    header = _parse_cbar_header(archive_bytes, archive_path.name)
+    entries = _parse_cbar_entries(
+        archive_bytes, archive_path.name, header, disallowed_names
+    )
+    destination_directory.mkdir(parents=True, exist_ok=True)
+    for entry in entries:
+        (destination_directory / entry.name).write_bytes(
+            archive_bytes[entry.offset : entry.offset + entry.size]
+        )
+    return tuple(entry.name for entry in entries)
 
 
 def _extract_ui_cbfs(
