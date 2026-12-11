@@ -53,6 +53,94 @@ def _build_cbar_archive(entries: Sequence[tuple[str, bytes]]) -> bytes:
     return bytes(header + dentries + payload_bytes)
 
 
+class _RecordingCbfstool:
+    """Fake cbfstool recording staging directory reuse and cleanup.
+
+    Attributes:
+        staging_directories: Unique parent directories used for CBAR files.
+        residual_staged_files: Pre-existing files seen in staging per CBAR call.
+    """
+
+    def __init__(self) -> None:
+        """Initializes the instance."""
+        self.staging_directories: set[pathlib.Path] = set()
+        self.residual_staged_files: list[list[str]] = []
+
+    def __call__(
+        self, command: Sequence[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        """Simulates cbfstool print and extract for multiple UI CBAR entries.
+
+        Args:
+            command: Subprocess argv list passed to ``cbfstool``.
+            **_kwargs: Unused ``subprocess.run`` keyword arguments.
+
+        Returns:
+            Completed process output simulating ``cbfstool``.
+        """
+        if "print" in command:
+            return subprocess.CompletedProcess(
+                args=command,
+                returncode=0,
+                stdout=(
+                    "locales\t0x0\n"
+                    "vbgfx.bin\t0x10\n"
+                    "font.bin\t0x20\n"
+                    "locale_en.bin\t0x30\n"
+                ),
+                stderr="",
+            )
+        cbfs_name = command[command.index("-n") + 1]
+        target_path = pathlib.Path(command[command.index("-f") + 1])
+        if cbfs_name == "locales":
+            target_path.write_text("en,0\n", encoding="utf-8")
+        else:
+            self.staging_directories.add(target_path.parent)
+            self.residual_staged_files.append(
+                [entry.name for entry in target_path.parent.iterdir()]
+            )
+            target_path.write_bytes(
+                _build_cbar_archive(((f"{cbfs_name}.bmp", b"BM"),))
+            )
+        return subprocess.CompletedProcess(
+            args=command, returncode=0, stdout="", stderr=""
+        )
+
+
+def _fake_cbfstool_corrupt_vbgfx(
+    command: Sequence[str], **_kwargs: object
+) -> subprocess.CompletedProcess[str]:
+    """Simulates cbfstool print/extract returning a reserved vbgfx entry.
+
+    Args:
+        command: Subprocess argv list passed to ``cbfstool``.
+        **_kwargs: Unused ``subprocess.run`` keyword arguments.
+
+    Returns:
+        Completed process output simulating ``cbfstool``.
+    """
+    if "print" in command:
+        return subprocess.CompletedProcess(
+            args=command,
+            returncode=0,
+            stdout="locales\t0x0\nfont.bin\t0x10\nvbgfx.bin\t0x20\n",
+            stderr="",
+        )
+    cbfs_name = command[command.index("-n") + 1]
+    target_path = pathlib.Path(command[command.index("-f") + 1])
+    if cbfs_name == "locales":
+        target_path.write_text("en,0\n", encoding="utf-8")
+    elif cbfs_name == "font.bin":
+        target_path.write_bytes(
+            _build_cbar_archive((("idx000_20.bmp", b"BM"),))
+        )
+    elif cbfs_name == "vbgfx.bin":
+        target_path.write_bytes(_build_cbar_archive((("glyph", b"BM"),)))
+    return subprocess.CompletedProcess(
+        args=command, returncode=0, stdout="", stderr=""
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class _LapisWorkspace:
     """Synthetic workspace paths for a single-model lapis validation test.
@@ -243,14 +331,12 @@ class UiRointeropTest(unittest.TestCase):
                     args=("validate",), returncode=0, stdout="PASS\n", stderr=""
                 ),
                 subprocess.CompletedProcess(
-                    args=("validate",), returncode=0, stdout="PASS\n", stderr=""
-                ),
-                subprocess.CompletedProcess(
                     args=("validate",),
                     returncode=1,
                     stdout="FAIL: missing navigate_header.bmp\n",
                     stderr=(
-                        "FAIL [en/DEV]: File 'navigate_header.bmp' not found\n"
+                        "FAIL [rw/en/DEV]: "
+                        "File 'navigate_header.bmp' not found\n"
                     ),
                 ),
             ]
@@ -265,13 +351,20 @@ class UiRointeropTest(unittest.TestCase):
                 )
 
         self.assertEqual(warn_exit, 0)
+        self.assertEqual(mock_subprocess_run.call_count, 2)
+        self_command = mock_subprocess_run.call_args_list[0].args[0]
+        shipped_command = mock_subprocess_run.call_args_list[1].args[0]
+        self.assertNotIn("--skip-ro-screens", self_command)
+        self.assertNotIn("--mode", self_command)
+        self.assertIn("--skip-ro-screens", shipped_command)
+        self.assertNotIn("--allow-optional-battery", shipped_command)
         combined_logs = "\n".join(captured_logs.output)
         self.assertIn(
             "FAIL [fatcat/lapis shipped-ro:lapis.16650.89.0.tar.bz2]",
             combined_logs,
         )
         self.assertIn("File 'navigate_header.bmp' not found", combined_logs)
-        self.assertIn("2 passed, 1 failed, 0 skipped", combined_logs)
+        self.assertIn("1 passed, 1 failed, 0 skipped", combined_logs)
 
     @mock.patch.object(
         ui_rointerop.subprocess,
@@ -434,6 +527,188 @@ class UiRointeropTest(unittest.TestCase):
                             disallowed_names=frozenset({"locales"}),
                         )
                     self.assertFalse(output_directory.exists())
+
+    def test_given_cbfs_archive_names_when_mapped_then_uses_bmpblk_layout(
+        self,
+    ) -> None:
+        root = pathlib.Path("/tmp/bmpblk")
+        expected_by_name = {
+            "vbgfx.bin": root,
+            "font.bin": root / "glyph",
+            "locale_en.bin": root / "locale" / "ro" / "en",
+            "rw_locale_zh-TW.bin": root / "locale" / "rw" / "zh-TW",
+        }
+        for cbfs_name, expected_directory in expected_by_name.items():
+            self.assertEqual(
+                ui_rointerop.archive_destination_directory(root, cbfs_name),
+                expected_directory,
+            )
+        invalid_names = (
+            "locale_..bin",
+            "locale_...bin",
+            "locale_.bin",
+            "rw_locale_.bin",
+            "rw_locale_../en.bin",
+            "locales",
+            "unknown.bin",
+        )
+        for invalid_name in invalid_names:
+            with self.subTest(cbfs_name=invalid_name):
+                with self.assertRaises(ValueError):
+                    ui_rointerop.archive_destination_directory(
+                        root, invalid_name
+                    )
+
+    @mock.patch.object(ui_rointerop.subprocess, "run", autospec=True)
+    def test_given_multiple_cbars_when_extracted_then_reuses_and_cleans_stage(
+        self,
+        mock_subprocess_run: mock.MagicMock,
+    ) -> None:
+        recorder = _RecordingCbfstool()
+        mock_subprocess_run.side_effect = recorder
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_directory = pathlib.Path(temporary_directory) / "bmpblk"
+            # pylint: disable=protected-access
+            extracted = ui_rointerop._extract_ui_cbfs(
+                pathlib.Path("/usr/bin/cbfstool"),
+                pathlib.Path("/tmp/image.bin"),
+                "COREBOOT",
+                output_directory,
+                rw_only=False,
+            )
+            # pylint: enable=protected-access
+            self.assertEqual(
+                extracted, ("locales", "vbgfx.bin", "font.bin", "locale_en.bin")
+            )
+            self.assertEqual(
+                (output_directory / "locales").read_text(encoding="utf-8"),
+                "en,0\n",
+            )
+            self.assertTrue((output_directory / "vbgfx.bin.bmp").is_file())
+            self.assertTrue(
+                (output_directory / "glyph" / "font.bin.bmp").is_file()
+            )
+            self.assertTrue(
+                (
+                    output_directory
+                    / "locale"
+                    / "ro"
+                    / "en"
+                    / "locale_en.bin.bmp"
+                ).is_file()
+            )
+
+        self.assertEqual(len(recorder.staging_directories), 1)
+        self.assertEqual(recorder.residual_staged_files, [[], [], []])
+        staging_directory = next(iter(recorder.staging_directories))
+        self.assertFalse(staging_directory.exists())
+
+    @mock.patch.object(ui_rointerop.subprocess, "run", autospec=True)
+    @mock.patch.object(
+        ui_rointerop,
+        "_extract_ui_cbfs",
+        autospec=True,
+        side_effect=[
+            ("locales", "vbgfx.bin"),
+            subprocess.CalledProcessError(1, ["cbfstool"], stderr="no region"),
+        ],
+    )
+    @mock.patch.object(
+        ui_rointerop,
+        "_download_unique_ro_tarballs",
+        autospec=True,
+        return_value={},
+    )
+    @mock.patch.object(
+        ui_rointerop,
+        "_build_validators",
+        autospec=True,
+        side_effect=_fake_build_validators,
+    )
+    @mock.patch.object(
+        ui_rointerop.shutil,
+        "which",
+        autospec=True,
+        return_value="/usr/bin/cbfstool",
+    )
+    def test_given_missing_fw_main_a_when_strict_then_still_runs_self_check(
+        self,
+        _mock_which: mock.MagicMock,
+        _mock_build: mock.MagicMock,
+        _mock_download: mock.MagicMock,
+        _mock_extract: mock.MagicMock,
+        mock_subprocess_run: mock.MagicMock,
+    ) -> None:
+        ro_uri = "gs://firmware-image-archive/lapis.16650.89.0.tar.bz2"
+        mock_subprocess_run.return_value = subprocess.CompletedProcess(
+            args=("validate",), returncode=1, stdout="FAIL\n", stderr="missing"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = pathlib.Path(temporary_directory)
+            workspace = _populate_lapis_workspace(root, ro_uri)
+            with self.assertLogs(level="WARNING") as captured_logs:
+                exit_code = ui_rointerop.run_ui_rointerop_tests(
+                    firmware_targets=("fatcat",),
+                    checkout_root=root,
+                    cpus=1,
+                    warn_only=False,
+                    build_root=workspace.build_root,
+                )
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(mock_subprocess_run.call_count, 1)
+        command = mock_subprocess_run.call_args_list[0].args[0]
+        self.assertNotIn("--rw-dir", command)
+        self.assertIn(
+            "SKIP [fatcat/lapis extract-candidate-rw]",
+            "\n".join(captured_logs.output),
+        )
+
+    @mock.patch.object(ui_rointerop.subprocess, "run", autospec=True)
+    @mock.patch.object(
+        ui_rointerop,
+        "_download_unique_ro_tarballs",
+        autospec=True,
+        return_value={},
+    )
+    @mock.patch.object(
+        ui_rointerop,
+        "_build_validators",
+        autospec=True,
+        side_effect=_fake_build_validators,
+    )
+    @mock.patch.object(
+        ui_rointerop.shutil,
+        "which",
+        autospec=True,
+        return_value="/usr/bin/cbfstool",
+    )
+    def test_given_corrupt_vbgfx_cbar_when_strict_then_fails_cleanly(
+        self,
+        _mock_which: mock.MagicMock,
+        _mock_build: mock.MagicMock,
+        _mock_download: mock.MagicMock,
+        mock_subprocess_run: mock.MagicMock,
+    ) -> None:
+        ro_uri = "gs://firmware-image-archive/lapis.16650.89.0.tar.bz2"
+        mock_subprocess_run.side_effect = _fake_cbfstool_corrupt_vbgfx
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = pathlib.Path(temporary_directory)
+            workspace = _populate_lapis_workspace(root, ro_uri)
+            with self.assertLogs(level="WARNING") as captured_logs:
+                exit_code = ui_rointerop.run_ui_rointerop_tests(
+                    firmware_targets=("fatcat",),
+                    checkout_root=root,
+                    cpus=1,
+                    warn_only=False,
+                    build_root=workspace.build_root,
+                )
+
+        self.assertEqual(exit_code, 1)
+        combined_logs = "\n".join(captured_logs.output)
+        self.assertIn(
+            "Invalid candidate RO CBAR archive: vbgfx.bin:", combined_logs
+        )
 
 
 if __name__ == "__main__":

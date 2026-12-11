@@ -29,6 +29,10 @@ _CBFS_ARCHIVE_SUFFIX = ".bin"
 _RO_CBFS_REGION = "COREBOOT"
 _RW_CBFS_REGION = "FW_MAIN_A"
 
+# Top-level loose bmpblk directory entries that vbgfx.bin must not overwrite
+# because vbgfx.bin unpacks directly into the root bmpblk directory.
+_VBGFX_RESERVED_NAMES = frozenset({"locales", "glyph", "locale"})
+
 # Depthcharge CBAR binary layout from libpayload/include/archive.h:
 # 16-byte directory header (4-byte magic "CBAR", uint32 version=0, uint32 total
 # size, uint32 entry count) followed by count * 40-byte dentries (32-byte name,
@@ -401,40 +405,68 @@ def unpack_cbar_archive(
     return tuple(entry.name for entry in entries)
 
 
-def _extract_ui_cbfs(
+def archive_destination_directory(
+    output_directory: pathlib.Path, cbfs_name: str
+) -> pathlib.Path:
+    """Maps a UI CBFS CBAR archive name to its loose bmpblk subdirectory.
+
+    Args:
+        output_directory: Root loose bmpblk directory.
+        cbfs_name: Validated UI CBAR filename from CBFS.
+
+    Returns:
+        Subdirectory under ``output_directory`` where entries belong.
+
+    Raises:
+        ValueError: If ``cbfs_name`` is not a recognized CBAR archive name.
+    """
+    if cbfs_name == "vbgfx.bin":
+        return output_directory
+    if cbfs_name == "font.bin":
+        return output_directory / "glyph"
+    for prefix, section in (
+        (_RO_LOCALE_PREFIX, "ro"),
+        (_RW_LOCALE_PREFIX, "rw"),
+    ):
+        if cbfs_name.startswith(prefix) and cbfs_name.endswith(
+            _CBFS_ARCHIVE_SUFFIX
+        ):
+            locale_code = cbfs_name.removeprefix(prefix).removesuffix(
+                _CBFS_ARCHIVE_SUFFIX
+            )
+            if _is_safe_archive_member_name(locale_code):
+                return output_directory / "locale" / section / locale_code
+    raise ValueError(f"Unexpected CBAR filename: {cbfs_name}")
+
+
+def _extract_single_cbfs_asset(
     cbfstool_path: pathlib.Path,
     image_path: pathlib.Path,
     region: str,
+    name: str,
     output_directory: pathlib.Path,
-    rw_only: bool,
-) -> tuple[str, ...]:
-    """Extracts Depthcharge UI CBFS files from an AP firmware region.
+    staging_directory: pathlib.Path,
+) -> None:
+    """Extracts one UI CBFS entry and unpacks CBAR archives into bmpblk layout.
 
     Args:
         cbfstool_path: Path to the ``cbfstool`` executable.
         image_path: Path to the AP firmware ``.bin`` image.
         region: FMAP region name (``COREBOOT`` or ``FW_MAIN_A``).
-        output_directory: Directory where extracted files are written.
-        rw_only: True to extract only ``rw_locale_*.bin`` overrides.
-
-    Returns:
-        Tuple of extracted CBFS filenames.
+        name: Validated CBFS entry filename.
+        output_directory: Root loose bmpblk directory.
+        staging_directory: Shared temporary directory for extracted CBAR files.
 
     Raises:
-        subprocess.CalledProcessError: If ``cbfstool`` fails.
+        subprocess.CalledProcessError: If ``cbfstool extract`` fails.
+        ValueError: If an extracted CBAR archive is malformed.
     """
-    output_directory.mkdir(parents=True, exist_ok=True)
-    listing = subprocess.run(
-        [str(cbfstool_path), str(image_path), "print", "-r", region, "-k"],
-        capture_output=True,
-        check=True,
-        text=True,
-    )
-    extracted_names: list[str] = []
-    for raw_line in listing.stdout.splitlines():
-        name = raw_line.split("\t", maxsplit=1)[0].strip()
-        if not _is_safe_cbfs_filename(name, rw_only=rw_only):
-            continue
+    is_cbar_archive = name != "locales"
+    if is_cbar_archive:
+        extract_target = staging_directory / name
+    else:
+        extract_target = output_directory / name
+    try:
         subprocess.run(
             [
                 str(cbfstool_path),
@@ -445,13 +477,75 @@ def _extract_ui_cbfs(
                 "-n",
                 name,
                 "-f",
-                str(output_directory / name),
+                str(extract_target),
             ],
             capture_output=True,
             check=True,
             text=True,
         )
-        extracted_names.append(name)
+        if is_cbar_archive:
+            if name == "vbgfx.bin":
+                disallowed_names: Set[str] = _VBGFX_RESERVED_NAMES
+            else:
+                disallowed_names = frozenset()
+            unpack_cbar_archive(
+                extract_target,
+                archive_destination_directory(output_directory, name),
+                disallowed_names=disallowed_names,
+            )
+    finally:
+        if is_cbar_archive:
+            extract_target.unlink(missing_ok=True)
+
+
+def _extract_ui_cbfs(
+    cbfstool_path: pathlib.Path,
+    image_path: pathlib.Path,
+    region: str,
+    output_directory: pathlib.Path,
+    rw_only: bool,
+) -> tuple[str, ...]:
+    """Extracts and unpacks Depthcharge UI CBFS assets into loose bmpblk layout.
+
+    Args:
+        cbfstool_path: Path to the ``cbfstool`` executable.
+        image_path: Path to the AP firmware ``.bin`` image.
+        region: FMAP region name (``COREBOOT`` or ``FW_MAIN_A``).
+        output_directory: Root directory for the unpacked loose bmpblk tree.
+        rw_only: True to extract only ``rw_locale_*.bin`` overrides.
+
+    Returns:
+        Tuple of extracted CBFS filenames.
+
+    Raises:
+        subprocess.CalledProcessError: If ``cbfstool`` fails.
+        ValueError: If any extracted CBAR archive is malformed.
+    """
+    output_directory.mkdir(parents=True, exist_ok=True)
+    listing = subprocess.run(
+        [str(cbfstool_path), str(image_path), "print", "-r", region, "-k"],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    extracted_names: list[str] = []
+    with tempfile.TemporaryDirectory(
+        prefix="cbfs_extract_"
+    ) as staging_directory_name:
+        staging_directory = pathlib.Path(staging_directory_name)
+        for raw_line in listing.stdout.splitlines():
+            name = raw_line.split("\t", maxsplit=1)[0].strip()
+            if not _is_safe_cbfs_filename(name, rw_only=rw_only):
+                continue
+            _extract_single_cbfs_asset(
+                cbfstool_path,
+                image_path,
+                region,
+                name,
+                output_directory,
+                staging_directory,
+            )
+            extracted_names.append(name)
     return tuple(extracted_names)
 
 
@@ -602,23 +696,20 @@ def _run_validator(
     check_name: str,
     ro_directory: pathlib.Path,
     rw_directory: pathlib.Path | None,
-    mode: str,
     locale: str,
-    allow_optional_battery: bool = False,
+    skip_ro_screens: bool = False,
 ) -> UiCheckResult:
-    """Executes the compiled Depthcharge UI validator on one RO/RW CBFS pair.
+    """Executes the compiled Depthcharge UI validator on one RO/RW asset pair.
 
     Args:
         validator_path: Path to the compiled ``validate/run`` executable.
         target: Board/target name.
         model: Firmware image model name.
         check_name: Human-readable label for this validation check.
-        ro_directory: Directory of extracted RO CBFS UI assets.
-        rw_directory: Optional directory of extracted RW ``rw_locale_*.bin``.
-        mode: Validator mode (``"ro"`` or ``"rw"``).
+        ro_directory: Directory of unpacked RO bmpblk UI assets.
+        rw_directory: Optional directory of unpacked RW ``locale/rw/`` assets.
         locale: Locale code or ``"all"``.
-        allow_optional_battery: True to ignore missing optional battery icons
-            when validating against older shipped RO images.
+        skip_ro_screens: True to validate only RW screens (old-RO + new-RW).
 
     Returns:
         Structured validation outcome.
@@ -627,15 +718,13 @@ def _run_validator(
         str(validator_path),
         "--ro-dir",
         str(ro_directory),
-        "--mode",
-        mode,
         "--locale",
         locale,
     ]
     if rw_directory is not None:
         command.extend(["--rw-dir", str(rw_directory)])
-    if allow_optional_battery:
-        command.append("--allow-optional-battery")
+    if skip_ro_screens:
+        command.append("--skip-ro-screens")
 
     try:
         completed = subprocess.run(
@@ -671,6 +760,61 @@ def _run_validator(
         summary=summary,
         error_lines=stderr_lines[:_MAX_STDERR_LINES_TO_LOG],
     )
+
+
+def _extract_cbfs_or_error(
+    image: ro_uri_resolver.BuiltApImage,
+    cbfstool_path: pathlib.Path,
+    image_path: pathlib.Path,
+    region: str,
+    output_directory: pathlib.Path,
+    check_name: str,
+    label: str,
+    skip_on_extract_error: bool,
+) -> UiCheckResult | None:
+    """Extracts and unpacks CBFS UI assets, returning a failure result on error.
+
+    Args:
+        image: Candidate AP image metadata for target and model labels.
+        cbfstool_path: Path to ``cbfstool``.
+        image_path: Firmware ``.bin`` image to extract from.
+        region: FMAP region name (``COREBOOT`` or ``FW_MAIN_A``).
+        output_directory: Destination loose bmpblk root directory.
+        check_name: Check label recorded on error.
+        label: Human-readable description of the image section being unpacked.
+        skip_on_extract_error: True to mark ``cbfstool`` failures as skipped.
+
+    Returns:
+        ``None`` on success, or a failing/skipped ``UiCheckResult`` on error.
+    """
+    try:
+        _extract_ui_cbfs(
+            cbfstool_path,
+            image_path,
+            region,
+            output_directory,
+            rw_only=(region == _RW_CBFS_REGION),
+        )
+    except subprocess.CalledProcessError as error:
+        return UiCheckResult(
+            target=image.target,
+            model=image.model,
+            check_name=check_name,
+            passed=False,
+            skipped=skip_on_extract_error,
+            summary=_format_subprocess_error(
+                f"Failed to extract {label} CBFS", error
+            ),
+        )
+    except ValueError as error:
+        return UiCheckResult(
+            target=image.target,
+            model=image.model,
+            check_name=check_name,
+            passed=False,
+            summary=f"Invalid {label} CBAR archive: {error}",
+        )
+    return None
 
 
 def _validate_shipped_ro(
@@ -723,39 +867,32 @@ def _validate_shipped_ro(
             summary=f"No AP .bin found inside {tarball_path.name}",
         )
 
-    shipped_cbfs_directory = shipped_directory / "cbfs"
+    shipped_assets_directory = shipped_directory / "bmpblk"
     try:
-        _extract_ui_cbfs(
+        extract_error = _extract_cbfs_or_error(
+            image,
             cbfstool_path,
             ro_image_path,
             _RO_CBFS_REGION,
-            shipped_cbfs_directory,
-            rw_only=False,
-        )
-    except subprocess.CalledProcessError as error:
-        return UiCheckResult(
-            target=image.target,
-            model=image.model,
-            check_name=check_name,
-            passed=False,
-            skipped=True,
-            summary=_format_subprocess_error(
-                "Failed to extract shipped RO CBFS", error
-            ),
+            shipped_assets_directory,
+            check_name,
+            "shipped RO",
+            skip_on_extract_error=True,
         )
     finally:
         ro_image_path.unlink(missing_ok=True)
+    if extract_error is not None:
+        return extract_error
 
     return _run_validator(
         validator_path,
         image.target,
         image.model,
         check_name,
-        shipped_cbfs_directory,
+        shipped_assets_directory,
         candidate_rw_directory,
-        mode="rw",
         locale=locale,
-        allow_optional_battery=True,
+        skip_ro_screens=True,
     )
 
 
@@ -784,75 +921,54 @@ def _validate_single_model(
     """
     candidate_ro_directory = model_work_directory / "candidate_ro"
     candidate_rw_directory = model_work_directory / "candidate_rw"
-    try:
-        _extract_ui_cbfs(
-            cbfstool_path,
-            image.image_path,
-            _RO_CBFS_REGION,
+    ro_extract_error = _extract_cbfs_or_error(
+        image,
+        cbfstool_path,
+        image.image_path,
+        _RO_CBFS_REGION,
+        candidate_ro_directory,
+        "extract-candidate-ro",
+        "candidate RO",
+        skip_on_extract_error=False,
+    )
+    if ro_extract_error is not None:
+        return (ro_extract_error,)
+
+    rw_extract_error = _extract_cbfs_or_error(
+        image,
+        cbfstool_path,
+        image.image_path,
+        _RW_CBFS_REGION,
+        candidate_rw_directory,
+        "extract-candidate-rw",
+        "candidate RW",
+        skip_on_extract_error=True,
+    )
+    if rw_extract_error is not None:
+        if not rw_extract_error.skipped:
+            return (rw_extract_error,)
+        self_ro_result = _run_validator(
+            validator_path,
+            image.target,
+            image.model,
+            "self",
             candidate_ro_directory,
-            rw_only=False,
+            None,
+            locale=locale,
         )
-    except subprocess.CalledProcessError as error:
-        return (
-            UiCheckResult(
-                target=image.target,
-                model=image.model,
-                check_name="extract-candidate-ro",
-                passed=False,
-                summary=_format_subprocess_error(
-                    "cbfstool COREBOOT extraction failed", error
-                ),
-            ),
-        )
+        return (self_ro_result, rw_extract_error)
 
     results: list[UiCheckResult] = [
         _run_validator(
             validator_path,
             image.target,
             image.model,
-            "self-ro",
+            "self",
             candidate_ro_directory,
-            None,
-            mode="ro",
+            candidate_rw_directory,
             locale=locale,
         )
     ]
-
-    try:
-        _extract_ui_cbfs(
-            cbfstool_path,
-            image.image_path,
-            _RW_CBFS_REGION,
-            candidate_rw_directory,
-            rw_only=True,
-        )
-    except subprocess.CalledProcessError as error:
-        results.append(
-            UiCheckResult(
-                target=image.target,
-                model=image.model,
-                check_name="extract-candidate-rw",
-                passed=False,
-                skipped=True,
-                summary=_format_subprocess_error(
-                    "cbfstool FW_MAIN_A extraction failed", error
-                ),
-            )
-        )
-        return tuple(results)
-
-    results.append(
-        _run_validator(
-            validator_path,
-            image.target,
-            image.model,
-            "self-rw",
-            candidate_ro_directory,
-            candidate_rw_directory,
-            mode="rw",
-            locale=locale,
-        )
-    )
     for index, ro_uri in enumerate(shipped_ro_uris):
         results.append(
             _validate_shipped_ro(
