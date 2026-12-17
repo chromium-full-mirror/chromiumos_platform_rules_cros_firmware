@@ -508,6 +508,233 @@ class FirmwareBuilderTest(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
+    def test_parse_args_html_flag_default_and_enabled(self):
+        """Verify --html defaults to False and parses when set (b/578963400)."""
+        self.assertFalse(
+            firmware_builder.parse_args(["--code-coverage", "bundle"]).html
+        )
+        self.assertTrue(
+            firmware_builder.parse_args(
+                ["--code-coverage", "--html", "bundle"]
+            ).html
+        )
+
+    @mock.patch("firmware_builder.repository_prep.find_checkout")
+    def test_bundle_coverage_html_skips_missing_empty_or_recordless_lcov(
+        self, mock_find_checkout
+    ):
+        """Verify --html skips genhtml when lcov.info has no SF: records."""
+        for label, content in (
+            ("missing", None),
+            ("empty", ""),
+            ("recordless", "TN:\n"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                tmp = pathlib.Path(td)
+                mock_find_checkout.return_value = tmp
+                if content is not None:
+                    work_dir = tmp / "build/ap"
+                    work_dir.mkdir(parents=True)
+                    (work_dir / "lcov.info").write_text(
+                        content, encoding="utf-8"
+                    )
+                bundle_dir = tmp / "bundle"
+                meta_file = tmp / "meta.json"
+                opts = argparse.Namespace(
+                    firmware_targets="brya",
+                    output_dir=str(bundle_dir),
+                    metadata=str(meta_file),
+                    bcs_version="1.0",
+                    code_coverage=True,
+                    html=True,
+                )
+                with (
+                    mock.patch.dict(os.environ, {}, clear=True),
+                    mock.patch("firmware_builder.log_cmd"),
+                    mock.patch.object(
+                        firmware_builder.subprocess,
+                        "run",
+                        autospec=True,
+                        spec_set=True,
+                    ) as mock_run,
+                ):
+                    self.assertEqual(firmware_builder.bundle(opts), 0)
+                cmds = [c.args[0] for c in mock_run.call_args_list]
+                self.assertEqual([cmd[0] for cmd in cmds], ["tar"])
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    [o["fileName"] for o in meta["objects"]],
+                    ["coverage.tbz2"],
+                )
+
+    @mock.patch("firmware_builder.repository_prep.find_checkout")
+    def test_bundle_coverage_html_lcov_v1_and_v2_flags(
+        self, mock_find_checkout
+    ):
+        """Verify --html invokes genhtml with LCOV 1.x vs 2.x flags."""
+        for major in (1, 2):
+            with (
+                self.subTest(lcov_major=major),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                tmp = pathlib.Path(td)
+                mock_find_checkout.return_value = tmp
+                work_dir = tmp / "build/ap"
+                work_dir.mkdir(parents=True)
+                lcov_path = work_dir / "lcov.info"
+                lcov_path.write_text(
+                    "TN:\nSF:src/a.c\nDA:1,1\nLF:1\nLH:1\nend_of_record\n",
+                    encoding="utf-8",
+                )
+                bundle_dir = tmp / "bundle"
+                meta_file = tmp / "meta.json"
+                opts = argparse.Namespace(
+                    firmware_targets="brya",
+                    output_dir=str(bundle_dir),
+                    metadata=str(meta_file),
+                    bcs_version="1.0",
+                    code_coverage=True,
+                    html=True,
+                )
+                with (
+                    mock.patch.dict(os.environ, {}, clear=True),
+                    mock.patch("firmware_builder.log_cmd"),
+                    mock.patch.object(
+                        firmware_builder,
+                        "_lcov_major_version",
+                        return_value=major,
+                    ),
+                    mock.patch.object(
+                        firmware_builder.subprocess,
+                        "run",
+                        autospec=True,
+                        spec_set=True,
+                    ) as mock_run,
+                ):
+                    self.assertEqual(firmware_builder.bundle(opts), 0)
+                genhtml_calls = [
+                    c
+                    for c in mock_run.call_args_list
+                    if c.args[0][0] == "genhtml"
+                ]
+                self.assertEqual(len(genhtml_calls), 1)
+                genhtml_cmd = genhtml_calls[0].args[0]
+                self.assertIn("--branch-coverage", genhtml_cmd)
+                self.assertIn(str((bundle_dir / "html").resolve()), genhtml_cmd)
+                self.assertEqual(genhtml_cmd[-1], str(lcov_path.resolve()))
+                self.assertEqual(genhtml_calls[0].kwargs["cwd"], tmp)
+                if major >= 2:
+                    self.assertIn("--synthesize-missing", genhtml_cmd)
+                    self.assertIn("--ignore-errors", genhtml_cmd)
+                else:
+                    self.assertNotIn("--synthesize-missing", genhtml_cmd)
+                    self.assertNotIn("--ignore-errors", genhtml_cmd)
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                html_objs = [
+                    o for o in meta["objects"] if o["fileName"] == "html"
+                ]
+                self.assertEqual(len(html_objs), 1)
+                self.assertIn("coverageHtml", html_objs[0])
+
+    @mock.patch("firmware_builder.repository_prep.find_checkout")
+    def test_bundle_coverage_html_without_code_coverage_flag(
+        self, mock_find_checkout
+    ):
+        """Verify --html alone runs genhtml without tar/coverage.tbz2."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            mock_find_checkout.return_value = tmp
+            work_dir = tmp / "build/ap"
+            work_dir.mkdir(parents=True)
+            (work_dir / "lcov.info").write_text(
+                "TN:\nSF:src/a.c\nDA:1,1\nLF:1\nLH:1\nend_of_record\n",
+                encoding="utf-8",
+            )
+            bundle_dir = tmp / "bundle"
+            meta_file = tmp / "meta.json"
+            opts = argparse.Namespace(
+                firmware_targets="",
+                output_dir=str(bundle_dir),
+                metadata=str(meta_file),
+                bcs_version="1.0",
+                code_coverage=False,
+                html=True,
+            )
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch("firmware_builder.log_cmd"),
+                mock.patch.object(
+                    firmware_builder, "_lcov_major_version", return_value=2
+                ),
+                mock.patch.object(
+                    firmware_builder.subprocess,
+                    "run",
+                    autospec=True,
+                    spec_set=True,
+                ) as mock_run,
+            ):
+                self.assertEqual(firmware_builder.bundle(opts), 0)
+            cmds = [c.args[0][0] for c in mock_run.call_args_list]
+            self.assertEqual(cmds, ["genhtml"])
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual([o["fileName"] for o in meta["objects"]], ["html"])
+
+    @mock.patch("firmware_builder.repository_prep.find_checkout")
+    def test_bundle_coverage_html_respects_sharding_from_cli_and_env(
+        self, mock_find_checkout
+    ):
+        """Verify --html skips genhtml on multi-shard CLI/USE/env runs."""
+        cases = (
+            ("cli_multi", {"shard_count": 2, "shard_index": 1}, {}, False),
+            ("cli_single", {"shard_count": 1, "shard_index": 1}, {}, True),
+            ("use_env", {}, {"USE": "shard_index_1 shard_count_2"}, False),
+            (
+                "fw_env",
+                {},
+                {"FIRMWARE_SHARD_INDEX": "2", "FIRMWARE_SHARD_COUNT": "3"},
+                False,
+            ),
+        )
+        for label, extra_opts, env_vars, expect_genhtml in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                tmp = pathlib.Path(td)
+                mock_find_checkout.return_value = tmp
+                work_dir = tmp / "build/ap"
+                work_dir.mkdir(parents=True)
+                (work_dir / "lcov.info").write_text(
+                    "TN:\nSF:src/a.c\nDA:1,1\nLF:1\nLH:1\nend_of_record\n",
+                    encoding="utf-8",
+                )
+                bundle_dir = tmp / "bundle"
+                meta_file = tmp / "meta.json"
+                opts = argparse.Namespace(
+                    firmware_targets="brya",
+                    output_dir=str(bundle_dir),
+                    metadata=str(meta_file),
+                    bcs_version="1.0",
+                    code_coverage=True,
+                    html=True,
+                    **extra_opts,
+                )
+                with (
+                    mock.patch.dict(os.environ, env_vars, clear=True),
+                    mock.patch("firmware_builder.log_cmd"),
+                    mock.patch.object(
+                        firmware_builder, "_lcov_major_version", return_value=2
+                    ),
+                    mock.patch.object(
+                        firmware_builder.subprocess,
+                        "run",
+                        autospec=True,
+                        spec_set=True,
+                    ) as mock_run,
+                ):
+                    self.assertEqual(firmware_builder.bundle(opts), 0)
+                ran_genhtml = any(
+                    c.args[0][0] == "genhtml" for c in mock_run.call_args_list
+                )
+                self.assertEqual(ran_genhtml, expect_genhtml)
+
     @mock.patch("firmware_builder.repository_prep.prepared_workspace")
     @mock.patch("firmware_builder.repository_prep.find_checkout")
     def test_merge_shards_outputs_json_for_subdirs_and_fails_closed(

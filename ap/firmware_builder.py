@@ -580,11 +580,21 @@ def get_coverage_work_dir():
         )
 
 
+def _lcov_has_records(lcov_path):
+    """Returns True if lcov_path contains at least one SF: source record."""
+    try:
+        with open(lcov_path, "r", encoding="utf-8", errors="replace") as f:
+            return any(line.startswith("SF:") for line in f)
+    except OSError:
+        return False
+
+
 def bundle_coverage(opts, bundle_dir, info):
-    """Packages lcov.info into coverage.tbz2 when code_coverage is enabled."""
-    if not getattr(opts, "code_coverage", False):
+    """Packages lcov.info (and optional HTML report) when requested."""
+    code_coverage = getattr(opts, "code_coverage", False)
+    want_html = getattr(opts, "html", False)
+    if not code_coverage and not want_html:
         return
-    tarball_path = (bundle_dir / "coverage.tbz2").resolve()
     lcov_file = next(
         (
             d / "lcov.info"
@@ -593,24 +603,70 @@ def bundle_coverage(opts, bundle_dir, info):
         ),
         None,
     )
-    with tempfile.TemporaryDirectory() as tmpdir:
-        if lcov_file:
-            work_cwd = lcov_file.parent.resolve()
-        else:
-            (pathlib.Path(tmpdir) / "lcov.info").write_text(
-                "", encoding="utf-8"
+    if code_coverage:
+        tarball_path = (bundle_dir / "coverage.tbz2").resolve()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            if lcov_file:
+                work_cwd = lcov_file.parent.resolve()
+            else:
+                (pathlib.Path(tmpdir) / "lcov.info").write_text(
+                    "", encoding="utf-8"
+                )
+                work_cwd = pathlib.Path(tmpdir)
+
+            cmd = ["tar", "cfj", str(tarball_path), "lcov.info"]
+            log_cmd(cmd, cwd=work_cwd)
+            subprocess.run(
+                cmd, check=True, cwd=work_cwd, stdin=subprocess.DEVNULL
             )
-            work_cwd = pathlib.Path(tmpdir)
 
-        cmd = ["tar", "cfj", str(tarball_path), "lcov.info"]
-        log_cmd(cmd, cwd=work_cwd)
-        subprocess.run(cmd, check=True, cwd=work_cwd, stdin=subprocess.DEVNULL)
+        meta = info.objects.add()
+        meta.file_name = "coverage.tbz2"
+        meta.lcov_info.type = (
+            firmware_pb2.FirmwareArtifactInfo.LcovTarballInfo.LcovType.LCOV
+        )
 
-    meta = info.objects.add()
-    meta.file_name = "coverage.tbz2"
-    meta.lcov_info.type = (
-        firmware_pb2.FirmwareArtifactInfo.LcovTarballInfo.LcovType.LCOV
-    )
+    shard_index, shard_count = get_shard_info(opts)
+    is_sharded = bool(shard_count and shard_count > 1 and shard_index)
+    if (
+        want_html
+        and not is_sharded
+        and lcov_file
+        and _lcov_has_records(lcov_file)
+    ):
+        html_dir = (bundle_dir / "html").resolve()
+        html_dir.mkdir(parents=True, exist_ok=True)
+        genhtml_bin = "genhtml"
+        cmd = [
+            genhtml_bin,
+            "--branch-coverage",
+            "-q",
+            "-o",
+            str(html_dir),
+            "-t",
+            "AP Firmware Coverage",
+            "-s",
+        ]
+        if _lcov_major_version(genhtml_bin) >= 2:
+            cmd.extend(
+                [
+                    "--synthesize-missing",
+                    "--ignore-errors",
+                    "inconsistent,inconsistent,mismatch,mismatch,"
+                    "negative,negative,unused,unused,empty,empty,"
+                    "source,source",
+                ]
+            )
+        cmd.append(str(lcov_file.resolve()))
+        try:
+            cwd = repository_prep.find_checkout()
+        except FileNotFoundError:
+            cwd = lcov_file.parent.resolve()
+        log_cmd(cmd, cwd=cwd)
+        subprocess.run(cmd, check=True, cwd=cwd, stdin=subprocess.DEVNULL)
+        meta = info.objects.add()
+        meta.file_name = "html"
+        meta.coverage_html.SetInParent()
 
 
 def merge_shards(opts):
@@ -1051,6 +1107,13 @@ def parse_args(args):
         action="store_true",
         default=False,
         help="Build host-based unit tests for code coverage.",
+    )
+
+    parser.add_argument(
+        "--html",
+        action="store_true",
+        default=False,
+        help="Generate HTML coverage reports during bundle.",
     )
 
     parser.add_argument(
