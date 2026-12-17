@@ -77,13 +77,41 @@ def file_lock(lock_file_path=None):
 
 
 def _parallel_worker_config(opts, num_targets, env):
-    """Return (max_workers, jobs_per_board, worker_env) for parallel runs."""
+    """Return (max_workers, jobs, worker_env) for load-aware parallel runs."""
     cpus = _get_cpu_count(opts)
     max_workers = min(num_targets, cpus)
-    jobs_per_board = max(1, cpus // max_workers)
     worker_env = env.copy()
-    worker_env["MAKEOPTS"] = f"-j{jobs_per_board}"
-    return max_workers, jobs_per_board, worker_env
+    # Do not set EMERGE_DEFAULT_OPTS here: overriding it in the environment
+    # drops --with-bdepends=n from make.conf.generic-target and causes emerge
+    # to write BDEPEND packages into the read-only host chroot /var/db/pkg.
+    worker_env["MAKEOPTS"] = f"-j{cpus} -l{cpus}"
+    return max_workers, cpus, worker_env
+
+
+def _is_postsubmit_build(env) -> bool:
+    """Return True when LUCI_CONTEXT indicates a postsubmit realm.
+
+    Scoped strictly to ``:postsubmit`` so ``chromeos:staging`` (shared with
+    staging CQ) and ``chromeos:firmware`` branch builders still run board tests.
+    """
+    luci_context_path = env.get("LUCI_CONTEXT")
+    if not luci_context_path:
+        return False
+    try:
+        with open(luci_context_path, encoding="utf-8") as f:
+            ctx = json.load(f)
+    except (OSError, ValueError) as e:
+        logging.warning(
+            "Failed to read LUCI_CONTEXT %s: %s", luci_context_path, e
+        )
+        return False
+    if not isinstance(ctx, dict):
+        return False
+    realm = ctx.get("realm")
+    if not isinstance(realm, dict):
+        return False
+    realm_name = realm.get("name", "")
+    return isinstance(realm_name, str) and realm_name.endswith(":postsubmit")
 
 
 def _get_cpu_count(opts):
@@ -735,8 +763,17 @@ def test(opts: argparse.Namespace) -> int:
         subprocess.run(host_cmd, check=True, env=env, stdin=subprocess.DEVNULL)
     if not firmware_targets:
         return 0
-    max_workers, jobs_per_board, worker_env = _parallel_worker_config(
-        opts, len(firmware_targets), env
+    board_test_targets = firmware_targets
+    if _is_postsubmit_build(env):
+        board_test_targets = firmware_targets[:1]
+        logging.info(
+            "Running board unit tests on representative target %s on "
+            "postsubmit (skipping %d remaining targets).",
+            board_test_targets[0],
+            len(firmware_targets) - 1,
+        )
+    max_workers, jobs, worker_env = _parallel_worker_config(
+        opts, len(board_test_targets), env
     )
     worker_env.setdefault("CROS_CLEAN_OUTDATED_PKGS", "0")
 
@@ -748,7 +785,7 @@ def test(opts: argparse.Namespace) -> int:
                 "-v",
                 "--board",
                 build_target,
-                f"-j{jobs_per_board}",
+                f"-j{jobs}",
                 "--no-withrevdeps",
                 "--no-eclean",
             ]
@@ -758,12 +795,15 @@ def test(opts: argparse.Namespace) -> int:
             with file_lock():
                 log_cmd(cmd, env=worker_env)
                 subprocess.run(
-                    cmd, env=worker_env, check=True, stdin=subprocess.DEVNULL
+                    cmd,
+                    env=worker_env,
+                    check=True,
+                    stdin=subprocess.DEVNULL,
                 )
             test_cmd = [
                 "cros_run_unit_tests",
                 "--emerge-verbose",
-                f"-j{jobs_per_board}",
+                f"-j{jobs}",
                 "--board",
                 build_target,
                 "--packages",
@@ -773,7 +813,10 @@ def test(opts: argparse.Namespace) -> int:
             ]
             log_cmd(test_cmd, env=worker_env)
             subprocess.run(
-                test_cmd, check=True, env=worker_env, stdin=subprocess.DEVNULL
+                test_cmd,
+                check=True,
+                env=worker_env,
+                stdin=subprocess.DEVNULL,
             )
             return True
         except subprocess.CalledProcessError as e:
@@ -783,9 +826,9 @@ def test(opts: argparse.Namespace) -> int:
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=max_workers
     ) as executor:
-        results = list(executor.map(_test_target, firmware_targets))
+        results = list(executor.map(_test_target, board_test_targets))
 
-    failed_targets = [t for t, ok in zip(firmware_targets, results) if not ok]
+    failed_targets = [t for t, ok in zip(board_test_targets, results) if not ok]
     if failed_targets:
         print(f"Some targets failed tests: {failed_targets}")
         return 1

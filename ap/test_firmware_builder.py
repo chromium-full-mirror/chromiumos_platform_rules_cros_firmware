@@ -134,6 +134,13 @@ class FirmwareBuilderBuildEnvTest(unittest.TestCase):
 class FirmwareBuilderTest(unittest.TestCase):
     """Unit tests for AP firmware_builder functions."""
 
+    def setUp(self):
+        super().setUp()
+        env_patch = mock.patch.dict(os.environ, {}, clear=False)
+        env_patch.start()
+        os.environ.pop("LUCI_CONTEXT", None)
+        self.addCleanup(env_patch.stop)
+
     def test_get_build_env_preserves_use_and_adds_avb(self):
         """Verify get_build_env preserves existing flags and adds avb."""
         with mock.patch.dict(
@@ -631,7 +638,8 @@ class FirmwareBuilderTest(unittest.TestCase):
                                 probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
                             )
                     return subprocess.CompletedProcess(cmd, 0)
-                self.assertEqual(kwargs["env"]["MAKEOPTS"], "-j2")
+                self.assertEqual(kwargs["env"]["MAKEOPTS"], "-j4 -l4")
+                self.assertNotIn("EMERGE_DEFAULT_OPTS", kwargs["env"])
                 barrier.wait()
                 if "--build-target=skyrim" in cmd:
                     raise subprocess.CalledProcessError(1, cmd)
@@ -639,7 +647,11 @@ class FirmwareBuilderTest(unittest.TestCase):
 
             opts = argparse.Namespace(firmware_targets="brya,skyrim", cpus=4)
             with (
-                mock.patch.dict(os.environ, {"MAKEOPTS": "-j32"}, clear=False),
+                mock.patch.dict(
+                    os.environ,
+                    {"MAKEOPTS": "-j32"},
+                    clear=True,
+                ),
                 mock.patch("firmware_builder.SETUP_BOARD_LOCK_FILE", lock_path),
             ):
                 with mock.patch("firmware_builder.subprocess.run", fake_run):
@@ -648,7 +660,10 @@ class FirmwareBuilderTest(unittest.TestCase):
                     opts0 = argparse.Namespace(firmware_targets="brya", cpus=0)
                     self.assertEqual(firmware_builder.build(opts0), 0)
                     self.assertEqual(
-                        mock_ok.call_args[1]["env"]["MAKEOPTS"], "-j1"
+                        mock_ok.call_args.kwargs["env"]["MAKEOPTS"], "-j1 -l1"
+                    )
+                    self.assertNotIn(
+                        "EMERGE_DEFAULT_OPTS", mock_ok.call_args.kwargs["env"]
                     )
 
     def test_test_pipelines_locked_build_packages_and_parallel_tests(self):
@@ -664,25 +679,30 @@ class FirmwareBuilderTest(unittest.TestCase):
                             fcntl.flock(
                                 probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
                             )
-                    self.assertIn("-j2", cmd)
+                    self.assertIn("-j4", cmd)
                     self.assertIn("--no-withrevdeps", cmd)
                     self.assertIn("--no-eclean", cmd)
                     self.assertNotIn("--no-workon", cmd)
                     self.assertEqual(
                         "--skip-setup-board" in cmd, "atria" in cmd
                     )
-                    self.assertEqual(kwargs["env"]["MAKEOPTS"], "-j2")
+                    self.assertEqual(kwargs["env"]["MAKEOPTS"], "-j4 -l4")
+                    self.assertNotIn("EMERGE_DEFAULT_OPTS", kwargs["env"])
                     self.assertEqual(
                         kwargs["env"]["CROS_CLEAN_OUTDATED_PKGS"], "0"
                     )
                 elif cmd[0] == "cros_run_unit_tests" and "--board" in cmd:
-                    self.assertIn("-j2", cmd)
+                    self.assertIn("-j4", cmd)
                     barrier.wait()
                 return subprocess.CompletedProcess(cmd, 0)
 
             opts = argparse.Namespace(firmware_targets="atria,bluey", cpus="4")
             with (
-                mock.patch.dict(os.environ, {"MAKEOPTS": "-j32"}, clear=False),
+                mock.patch.dict(
+                    os.environ,
+                    {"MAKEOPTS": "-j32", "LUCI_CONTEXT": ""},
+                    clear=True,
+                ),
                 mock.patch("firmware_builder.SETUP_BOARD_LOCK_FILE", lock_path),
                 mock.patch("firmware_builder.subprocess.run", fake_run),
                 mock.patch(
@@ -701,6 +721,145 @@ class FirmwareBuilderTest(unittest.TestCase):
                 cpus=4,
                 warn_only=True,
             )
+
+    def test_parallel_worker_config_load_aware_shared_jobs_b598062831(self):
+        """Regression test (b/598062831): avoid static -j2 and preserve env."""
+        targets = ",".join(f"b{i}" for i in range(11))
+        opts = argparse.Namespace(firmware_targets=targets, cpus=32)
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.dict(os.environ, {"MAKEOPTS": "-j64"}, clear=True),
+            mock.patch(
+                "firmware_builder.SETUP_BOARD_LOCK_FILE",
+                os.path.join(tmpdir, "build.lock"),
+            ),
+            mock.patch("firmware_builder.subprocess.run") as mock_run,
+        ):
+            self.assertEqual(firmware_builder.build(opts), 0)
+            ap_calls = [
+                call
+                for call in mock_run.call_args_list
+                if call.args[0][:3] == ["cros", "ap", "build"]
+            ]
+            self.assertEqual(len(ap_calls), 11)
+            for call in ap_calls:
+                call_env = call.kwargs["env"]
+                self.assertEqual(call_env["MAKEOPTS"], "-j32 -l32")
+                self.assertNotIn("EMERGE_DEFAULT_OPTS", call_env)
+
+    def test_test_runs_single_board_on_postsubmit_b598062831(self):
+        """Regression test (b/598062831): run 1 board's tests on postsubmit."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lock_path = os.path.join(tmpdir, "setup_board.lock")
+            ps_ctx = pathlib.Path(tmpdir) / "postsubmit_ctx.json"
+            ps_ctx.write_text(
+                json.dumps({"realm": {"name": "chromeos:postsubmit"}}),
+                encoding="utf-8",
+            )
+            cq_ctx = pathlib.Path(tmpdir) / "cq_ctx.json"
+            cq_ctx.write_text(
+                json.dumps({"realm": {"name": "chromeos:cq"}}),
+                encoding="utf-8",
+            )
+            bad_ctx = pathlib.Path(tmpdir) / "bad_ctx.json"
+            bad_ctx.write_text("{not-json", encoding="utf-8")
+            list_ctx = pathlib.Path(tmpdir) / "list_ctx.json"
+            list_ctx.write_text("[]", encoding="utf-8")
+            null_realm_ctx = pathlib.Path(tmpdir) / "null_realm_ctx.json"
+            null_realm_ctx.write_text(
+                json.dumps({"realm": None}), encoding="utf-8"
+            )
+            missing_ctx = pathlib.Path(tmpdir) / "missing.json"
+
+            opts = argparse.Namespace(firmware_targets="atria,brya", cpus=4)
+            with (
+                mock.patch("firmware_builder.SETUP_BOARD_LOCK_FILE", lock_path),
+                mock.patch.dict(
+                    os.environ, {"LUCI_CONTEXT": str(ps_ctx)}, clear=True
+                ),
+                mock.patch("firmware_builder.subprocess.run") as mock_run,
+                mock.patch(
+                    "firmware_builder.ui_rointerop.run_ui_rointerop_tests",
+                    return_value=0,
+                ) as mock_ui,
+            ):
+                self.assertEqual(firmware_builder.test(opts), 0)
+                cmds = [c.args[0] for c in mock_run.call_args_list]
+                self.assertEqual(len(cmds), 3)
+                self.assertIn("--host", cmds[0])
+                self.assertEqual(
+                    cmds[1][:5],
+                    ["cros", "build-packages", "-v", "--board", "atria"],
+                )
+                self.assertEqual(cmds[2][0], "cros_run_unit_tests")
+                self.assertIn("atria", cmds[2])
+                self.assertFalse(any("brya" in c for c in cmds))
+                mock_ui.assert_called_once_with(
+                    firmware_targets=["atria", "brya"],
+                    checkout_root=firmware_builder.ROOT_DIR,
+                    cpus=4,
+                    warn_only=True,
+                )
+
+            # CQ and malformed/missing LUCI_CONTEXT must test all boards.
+            for ctx_env, expect_warning in (
+                ({"LUCI_CONTEXT": str(cq_ctx)}, False),
+                ({"LUCI_CONTEXT": str(bad_ctx)}, True),
+                ({"LUCI_CONTEXT": str(list_ctx)}, False),
+                ({"LUCI_CONTEXT": str(null_realm_ctx)}, False),
+                ({"LUCI_CONTEXT": str(missing_ctx)}, True),
+            ):
+                with (
+                    self.subTest(ctx_env=ctx_env),
+                    mock.patch(
+                        "firmware_builder.SETUP_BOARD_LOCK_FILE", lock_path
+                    ),
+                    mock.patch.dict(os.environ, ctx_env, clear=True),
+                    mock.patch("firmware_builder.subprocess.run") as mock_run,
+                    mock.patch(
+                        "firmware_builder.ui_rointerop.run_ui_rointerop_tests",
+                        return_value=0,
+                    ),
+                ):
+                    if expect_warning:
+                        with self.assertLogs(level="WARNING") as cm:
+                            self.assertEqual(firmware_builder.test(opts), 0)
+                        self.assertTrue(
+                            any(
+                                "Failed to read LUCI_CONTEXT" in m
+                                for m in cm.output
+                            )
+                        )
+                    else:
+                        self.assertEqual(firmware_builder.test(opts), 0)
+                    cmds = [c.args[0] for c in mock_run.call_args_list]
+                    tested = [
+                        c[c.index("--board") + 1]
+                        for c in cmds
+                        if c[0] == "cros_run_unit_tests" and "--board" in c
+                    ]
+                    self.assertEqual(sorted(tested), ["atria", "brya"])
+
+            # Code-coverage builds on postsubmit must still collect LCOV.
+            cov_opts = argparse.Namespace(
+                firmware_targets="brya", code_coverage=True, cpus=4
+            )
+            fake_info = pathlib.Path(tmpdir) / "lcov.info"
+            fake_info.write_text("LF:10\nLH:8\n", encoding="utf-8")
+            with (
+                mock.patch.dict(
+                    os.environ, {"LUCI_CONTEXT": str(ps_ctx)}, clear=True
+                ),
+                mock.patch(
+                    "firmware_builder.repository_prep.find_checkout",
+                    return_value=pathlib.Path(tmpdir),
+                ),
+                mock.patch(
+                    "firmware_builder.collect_ap_lcov", return_value=fake_info
+                ) as mock_lcov,
+            ):
+                self.assertEqual(firmware_builder.test(cov_opts), 0)
+                mock_lcov.assert_called_once()
 
     def test_test_build_packages_failure_releases_lock(self):
         """Verify failed build-packages unlocks so other targets complete."""
