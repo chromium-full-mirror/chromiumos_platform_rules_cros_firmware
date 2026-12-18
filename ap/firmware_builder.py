@@ -11,6 +11,7 @@ It gets invoked by chromite/api/controller/firmware.py.
 
 import argparse
 import collections
+from collections.abc import Mapping
 import concurrent.futures
 import contextlib
 import fcntl
@@ -26,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 
 # pylint: disable=import-error
 from google.protobuf import json_format
@@ -194,6 +196,37 @@ HOST_TEST_PACKAGES = (
     "sys-apps/coreboot-utils",
 )
 
+# Relative `cros ap build` build cost per board (approximate wall minutes on
+# load-aware firmware-ap-cq / firmware-ap-al-cq shards). Only used to balance
+# shards; unlisted boards use DEFAULT_TARGET_BUILD_COST.
+TARGET_BUILD_COST: Mapping[str, int] = types.MappingProxyType(
+    {
+        "nissa": 130,
+        "brya": 97,
+        "dedede": 73,
+        "fatcat": 73,
+        "brask": 69,
+        "skywalker": 58,
+        "rex": 56,
+        "jacuzzi": 50,
+        "ocelot": 49,
+        "volteer": 48,
+        "zork": 47,
+        "grunt": 46,
+        "brox": 42,
+        "strongbad": 41,
+        "hatch": 36,
+        "corsola": 36,
+        "skyrim": 35,
+        "calypso": 28,
+        "atria": 27,
+        "bluey": 25,
+        "puff": 24,
+        "asurada": 23,
+    }
+)
+DEFAULT_TARGET_BUILD_COST = 15
+
 
 def get_build_env(opts: argparse.Namespace) -> dict[str, str]:
     """Returns env dict preserving existing USE flags and adding avb."""
@@ -236,8 +269,20 @@ def get_shard_info(opts=None, env=None):
     return shard_index, shard_count
 
 
+def _target_build_cost(target: str) -> int:
+    """Return the relative build cost used to balance shards."""
+    return TARGET_BUILD_COST.get(target, DEFAULT_TARGET_BUILD_COST)
+
+
 def get_sharded_targets(opts, env=None):
-    """Splits opts.firmware_targets on ',' and returns this shard's slice."""
+    """Splits opts.firmware_targets on ',' and returns this shard's targets.
+
+    Targets are assigned costliest first to the least-loaded shard so the
+    slowest boards land on different shards. Equal-cost targets keep input
+    order and break shard-load ties toward the lowest shard index, so
+    uniform-cost lists still distribute round-robin. Targets within each
+    shard preserve their original input order.
+    """
     raw_targets = getattr(opts, "firmware_targets", "") or ""
     targets = [t.strip() for t in raw_targets.split(",") if t.strip()]
     shard_index, shard_count = get_shard_info(opts, env)
@@ -252,7 +297,19 @@ def get_sharded_targets(opts, env=None):
             raise ValueError(
                 f"Invalid shard_index {shard_index} for count {shard_count}"
             )
-        return targets[(shard_index - 1) :: shard_count]
+        if shard_count == 1:
+            return targets
+        shards: list[list[tuple[int, str]]] = [[] for _ in range(shard_count)]
+        loads = [0] * shard_count
+        for index, target in sorted(
+            enumerate(targets),
+            key=lambda item: _target_build_cost(item[1]),
+            reverse=True,
+        ):
+            lightest = loads.index(min(loads))
+            shards[lightest].append((index, target))
+            loads[lightest] += _target_build_cost(target)
+        return [target for _, target in sorted(shards[shard_index - 1])]
     return targets
 
 

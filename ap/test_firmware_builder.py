@@ -9,6 +9,7 @@ from collections.abc import Mapping
 import contextlib
 import fcntl
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -16,6 +17,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import types
 import unittest
 from unittest import mock
 
@@ -267,6 +269,120 @@ class FirmwareBuilderTest(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 firmware_builder.get_sharded_targets(opts)
+
+    def test_get_sharded_targets_balances_build_cost_and_preserves_order(self):
+        """Verify costly targets balance shards while keeping input order."""
+        costs = types.MappingProxyType({"a": 10, "b": 9, "c": 2, "d": 1})
+        with mock.patch.object(firmware_builder, "TARGET_BUILD_COST", costs):
+            shards = [
+                firmware_builder.get_sharded_targets(
+                    argparse.Namespace(
+                        firmware_targets="a,c,b,d", shard_count=2, shard_index=i
+                    )
+                )
+                for i in (1, 2)
+            ]
+        # Shard 1 gets a+d (11) and shard 2 gets b+c (11), each in input order.
+        self.assertEqual(shards, [["a", "d"], ["c", "b"]])
+
+    def test_get_sharded_targets_default_cost_and_empty_targets(self):
+        """Verify unlisted boards use default cost and empty input is safe."""
+        heavy = firmware_builder.DEFAULT_TARGET_BUILD_COST * 3
+        costs = types.MappingProxyType({"heavy": heavy})
+        with mock.patch.object(firmware_builder, "TARGET_BUILD_COST", costs):
+            shards = [
+                firmware_builder.get_sharded_targets(
+                    argparse.Namespace(
+                        firmware_targets="u1,heavy,u2,u3",
+                        shard_count=2,
+                        shard_index=i,
+                    )
+                )
+                for i in (1, 2)
+            ]
+        # Three unlisted boards (3 * default) balance opposite one heavy board.
+        self.assertEqual(shards, [["heavy"], ["u1", "u2", "u3"]])
+        self.assertEqual(
+            firmware_builder.get_sharded_targets(
+                argparse.Namespace(
+                    firmware_targets="", shard_count=3, shard_index=1
+                )
+            ),
+            [],
+        )
+
+    def test_get_sharded_targets_splits_heavy_boards_on_cq_and_al(self):
+        """Regression test for b/598062831 shard imbalance on CQ and AL CQ.
+
+        Round-robin slicing put brya and nissa on shard 4 of 5 on
+        firmware-ap-cq, and brya, fatcat, nissa, and skywalker all on shard 3
+        of 3 on firmware-ap-al-cq. Preserving intra-shard input order also
+        keeps ARM64 coverage in postsubmit's firmware_targets[:1] selection.
+        """
+        cros_targets = (
+            "asurada,brask,brox,brya,cherry,corsola,dedede,geralt,grunt,"
+            "guybrush,hatch,jacuzzi,kukui,nissa,puff,rex,skyrim,staryu,"
+            "strongbad,trogdor,volteer,zork"
+        )
+        cros_shards = [
+            firmware_builder.get_sharded_targets(
+                argparse.Namespace(
+                    firmware_targets=cros_targets, shard_count=5, shard_index=i
+                )
+            )
+            for i in range(1, 6)
+        ]
+        self.assertCountEqual(
+            list(itertools.chain.from_iterable(cros_shards)),
+            cros_targets.split(","),
+        )
+        self.assertFalse(
+            any("brya" in shard and "nissa" in shard for shard in cros_shards)
+        )
+        # Intra-shard input order stays sorted alphabetically and keeps ARM64
+        # boards (asurada, geralt) in shard[0] for postsubmit 1-board tests.
+        for shard in cros_shards:
+            self.assertEqual(shard, sorted(shard))
+        cros_first = {shard[0] for shard in cros_shards}
+        self.assertTrue({"asurada", "geralt"}.issubset(cros_first))
+
+        al_targets = (
+            "atria,bluey,brya,calypso,dougie,fatcat,geralt,jedi,nissa,"
+            "ocelot,rauru,skywalker,tanjiro"
+        )
+        al_shards = [
+            firmware_builder.get_sharded_targets(
+                argparse.Namespace(
+                    firmware_targets=al_targets, shard_count=3, shard_index=i
+                )
+            )
+            for i in range(1, 4)
+        ]
+        self.assertCountEqual(
+            list(itertools.chain.from_iterable(al_shards)),
+            al_targets.split(","),
+        )
+        # brya, fatcat, and nissa must land on three distinct shards.
+        heavy_shards = {
+            idx
+            for idx, shard in enumerate(al_shards)
+            if any(b in shard for b in ("brya", "fatcat", "nissa"))
+        }
+        self.assertEqual(len(heavy_shards), 3)
+        for shard in al_shards:
+            self.assertEqual(shard, sorted(shard))
+        al_first = {shard[0] for shard in al_shards}
+        self.assertIn("bluey", al_first)
+
+    def test_get_sharded_targets_single_shard_preserves_order(self):
+        """Verify shard_count=1 preserves input order without cost sorting."""
+        opts = argparse.Namespace(
+            firmware_targets="cherry,nissa,brya", shard_count=1, shard_index=1
+        )
+        self.assertEqual(
+            firmware_builder.get_sharded_targets(opts),
+            ["cherry", "nissa", "brya"],
+        )
 
     @mock.patch(
         "firmware_builder.ui_rointerop.run_ui_rointerop_tests", return_value=0
