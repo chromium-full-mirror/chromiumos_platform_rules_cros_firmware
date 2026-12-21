@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence, Set
 from concurrent import futures
 import dataclasses
 import hashlib
+import json
 import logging
 import lzma
 import pathlib
@@ -64,6 +65,17 @@ _URI_HASH_PREFIX_LENGTH = 12
 # not stall CQ for tens of minutes across multi-board builds.
 _GS_COPY_RETRIES = 2
 _MAX_DOWNLOAD_WORKERS = 8
+
+# Default JSON report path relative to the ChromeOS checkout root so
+# out-of-chroot recipe steps (UploadTestResults) can read and upload results.
+_RESULTS_RELATIVE_PATH = (
+    pathlib.Path("src")
+    / "platform"
+    / "rules_cros_firmware"
+    / "ap"
+    / "ui_rointerop_results.json"
+)
+_SHIPPED_RO_CHECK_PREFIX = "shipped-ro:"
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -985,6 +997,85 @@ def _validate_single_model(
     return tuple(results)
 
 
+def _result_status(result: UiCheckResult) -> str:
+    """Returns the ResultDB-compatible status string for ``result``.
+
+    Args:
+        result: Completed validation outcome for one model check.
+
+    Returns:
+        ``"SKIP"``, ``"PASS"``, or ``"FAIL"``.
+    """
+    if result.skipped:
+        return "SKIP"
+    if result.passed:
+        return "PASS"
+    return "FAIL"
+
+
+def _serialize_result(result: UiCheckResult) -> dict[str, object]:
+    """Serializes one validation outcome for JSON reporting.
+
+    Args:
+        result: Completed validation outcome for one model check.
+
+    Returns:
+        JSON-serializable dictionary representing ``result``.
+    """
+    return {
+        "target": result.target,
+        "model": result.model,
+        "check_name": result.check_name,
+        "status": _result_status(result),
+        "summary": result.summary,
+        "error_lines": list(result.error_lines),
+    }
+
+
+def _write_results_report(
+    results: Sequence[UiCheckResult],
+    warn_only: bool,
+    output_path: pathlib.Path,
+) -> None:
+    """Atomically writes a structured JSON summary of UI validation outcomes.
+
+    Args:
+        results: All per-model validation outcomes.
+        warn_only: True when failures are reported as non-blocking warnings.
+        output_path: Destination JSON file path inside the checkout.
+    """
+    serialized_results = [_serialize_result(result) for result in results]
+    failed_entries = [
+        entry for entry in serialized_results if entry["status"] == "FAIL"
+    ]
+    shipped_ro_failed_count = sum(
+        1
+        for entry in failed_entries
+        if str(entry["check_name"]).startswith(_SHIPPED_RO_CHECK_PREFIX)
+    )
+    payload: dict[str, object] = {
+        "warn_only": warn_only,
+        "counts": {
+            "passed": sum(
+                1 for entry in serialized_results if entry["status"] == "PASS"
+            ),
+            "failed": len(failed_entries),
+            "skipped": sum(
+                1 for entry in serialized_results if entry["status"] == "SKIP"
+            ),
+            "self_failed": len(failed_entries) - shipped_ro_failed_count,
+            "shipped_ro_failed": shipped_ro_failed_count,
+        },
+        "results": serialized_results,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = output_path.with_suffix(".json.tmp")
+    temporary_path.write_text(
+        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+    )
+    temporary_path.replace(output_path)
+
+
 def _log_results(results: Sequence[UiCheckResult], warn_only: bool) -> int:
     """Logs validation outcomes and returns the process exit status.
 
@@ -1119,6 +1210,7 @@ def run_ui_rointerop_tests(
     warn_only: bool = True,
     build_root: pathlib.Path = pathlib.Path("/build"),
     locale: str = "all",
+    results_output_path: pathlib.Path | None = None,
 ) -> int:
     """Validates Depthcharge UI RO/RW asset compatibility for built AP targets.
 
@@ -1129,11 +1221,19 @@ def run_ui_rointerop_tests(
         warn_only: When True, logs UI mismatches as warnings and returns ``0``.
         build_root: Sysroot parent directory containing ``<target>/firmware``.
         locale: Locale code to check, or ``"all"`` for every RO locale.
+        results_output_path: Optional JSON report destination; defaults to
+            ``<checkout_root>/src/platform/rules_cros_firmware/ap/
+            ui_rointerop_results.json``.
 
     Returns:
         ``0`` if all checks pass, are skipped cleanly, or ``warn_only`` is True;
         ``1`` if any check fails when ``warn_only`` is False.
     """
+    report_path = results_output_path or (
+        checkout_root / _RESULTS_RELATIVE_PATH
+    )
+    report_path.unlink(missing_ok=True)
+
     validate_source = (
         checkout_root
         / "src"
@@ -1152,6 +1252,16 @@ def run_ui_rointerop_tests(
     cbfstool_binary = shutil.which("cbfstool")
     if not cbfstool_binary:
         logging.warning("cbfstool not found in PATH; skipping UI check.")
+        missing_tool = UiCheckResult(
+            target="all",
+            model="all",
+            check_name="missing-cbfstool",
+            passed=False,
+            summary="cbfstool not found in PATH",
+        )
+        _write_results_report(
+            (missing_tool,), warn_only=warn_only, output_path=report_path
+        )
         return 0 if warn_only else 1
     cbfstool_path = pathlib.Path(cbfstool_binary)
 
@@ -1191,6 +1301,16 @@ def run_ui_rointerop_tests(
             logging.warning(
                 "Failed to build Depthcharge UI validator: %s", error
             )
+            build_failure = UiCheckResult(
+                target="all",
+                model="all",
+                check_name="build-validator",
+                passed=False,
+                summary=f"Failed to build Depthcharge UI validator: {error}",
+            )
+            _write_results_report(
+                (build_failure,), warn_only=warn_only, output_path=report_path
+            )
             return 0 if warn_only else 1
 
         tarball_path_by_uri = _download_unique_ro_tarballs(
@@ -1207,4 +1327,7 @@ def run_ui_rointerop_tests(
             locale,
         )
 
+    _write_results_report(
+        all_results, warn_only=warn_only, output_path=report_path
+    )
     return _log_results(all_results, warn_only=warn_only)

@@ -8,6 +8,7 @@
 from collections.abc import Mapping, Sequence
 import dataclasses
 import io
+import json
 import pathlib
 import struct
 import subprocess
@@ -709,6 +710,208 @@ class UiRointeropTest(unittest.TestCase):
         self.assertIn(
             "Invalid candidate RO CBAR archive: vbgfx.bin:", combined_logs
         )
+
+    def test_given_pass_fail_skip_when_run_then_writes_results_json(
+        self,
+    ) -> None:
+        ro_uri = "gs://firmware-image-archive/lapis.16650.89.0.tar.bz2"
+        missing_uri = "gs://firmware-image-archive/lapis.16650.1.0.tar.bz2"
+        self.enterContext(
+            mock.patch.object(
+                ui_rointerop.shutil,
+                "which",
+                autospec=True,
+                return_value="/usr/bin/cbfstool",
+            )
+        )
+        self.enterContext(
+            mock.patch.object(
+                ui_rointerop,
+                "_build_validators",
+                autospec=True,
+                side_effect=_fake_build_validators,
+            )
+        )
+        mock_download = self.enterContext(
+            mock.patch.object(
+                ui_rointerop,
+                "_download_unique_ro_tarballs",
+                autospec=True,
+            )
+        )
+        self.enterContext(
+            mock.patch.object(
+                ui_rointerop,
+                "_extract_ui_cbfs",
+                autospec=True,
+                return_value=("locales", "vbgfx.bin"),
+            )
+        )
+        self.enterContext(
+            mock.patch.object(
+                ui_rointerop.ro_uri_resolver,
+                "load_shipped_ro_uris_by_model",
+                autospec=True,
+                return_value={"lapis": (ro_uri, missing_uri)},
+            )
+        )
+        mock_subprocess_run = self.enterContext(
+            mock.patch.object(
+                ui_rointerop.subprocess,
+                "run",
+                autospec=True,
+            )
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = pathlib.Path(temporary_directory)
+            workspace = _populate_lapis_workspace(root, ro_uri)
+            mock_download.return_value = {
+                ro_uri: workspace.ro_tarball_path,
+                missing_uri: None,
+            }
+            mock_subprocess_run.side_effect = [
+                subprocess.CompletedProcess(
+                    args=("validate",), returncode=0, stdout="PASS\n", stderr=""
+                ),
+                subprocess.CompletedProcess(
+                    args=("validate",),
+                    returncode=1,
+                    stdout="FAIL: 1/2 case(s) failed\n",
+                    stderr="File '/tmp/bmpblk/ic_construction.bmp' not found\n",
+                ),
+            ]
+            with self.assertLogs(level="INFO"):
+                exit_code = ui_rointerop.run_ui_rointerop_tests(
+                    firmware_targets=("fatcat",),
+                    checkout_root=root,
+                    cpus=1,
+                    warn_only=True,
+                    build_root=workspace.build_root,
+                )
+
+            report_path = (
+                root
+                / "src"
+                / "platform"
+                / "rules_cros_firmware"
+                / "ap"
+                / "ui_rointerop_results.json"
+            )
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(exit_code, 0)
+        self.assertTrue(report["warn_only"])
+        self.assertEqual(
+            report["counts"],
+            {
+                "passed": 1,
+                "failed": 1,
+                "skipped": 1,
+                "self_failed": 0,
+                "shipped_ro_failed": 1,
+            },
+        )
+        self.assertEqual(
+            [entry["status"] for entry in report["results"]],
+            ["PASS", "FAIL", "SKIP"],
+        )
+        self.assertEqual(
+            report["results"][1]["error_lines"],
+            ["File '/tmp/bmpblk/ic_construction.bmp' not found"],
+        )
+
+    def test_given_stale_report_when_validator_absent_then_removes_report(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = pathlib.Path(temporary_directory)
+            report_path = (
+                root
+                / "src"
+                / "platform"
+                / "rules_cros_firmware"
+                / "ap"
+                / "ui_rointerop_results.json"
+            )
+            report_path.parent.mkdir(parents=True)
+            report_path.write_text('{"stale": true}\n', encoding="utf-8")
+
+            exit_code = ui_rointerop.run_ui_rointerop_tests(
+                firmware_targets=("fatcat",),
+                checkout_root=root,
+                warn_only=True,
+            )
+
+            self.assertEqual(exit_code, 0)
+            self.assertFalse(report_path.exists())
+
+    def test_given_validator_build_error_when_warn_only_then_records_failure(
+        self,
+    ) -> None:
+        self.enterContext(
+            mock.patch.object(
+                ui_rointerop.shutil,
+                "which",
+                autospec=True,
+                return_value="/usr/bin/cbfstool",
+            )
+        )
+        self.enterContext(
+            mock.patch.object(
+                ui_rointerop,
+                "_build_validators",
+                autospec=True,
+                side_effect=subprocess.CalledProcessError(2, ["make"]),
+            )
+        )
+        ro_uri = "gs://firmware-image-archive/lapis.16650.89.0.tar.bz2"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = pathlib.Path(temporary_directory)
+            workspace = _populate_lapis_workspace(root, ro_uri)
+            custom_report = root / "custom_report.json"
+            with self.assertLogs(level="WARNING"):
+                exit_code = ui_rointerop.run_ui_rointerop_tests(
+                    firmware_targets=("fatcat",),
+                    checkout_root=root,
+                    cpus=1,
+                    warn_only=True,
+                    build_root=workspace.build_root,
+                    results_output_path=custom_report,
+                )
+
+            report = json.loads(custom_report.read_text(encoding="utf-8"))
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(report["counts"]["failed"], 1)
+        self.assertEqual(report["counts"]["self_failed"], 1)
+        self.assertEqual(report["counts"]["shipped_ro_failed"], 0)
+        self.assertEqual(report["results"][0]["check_name"], "build-validator")
+
+    @mock.patch.object(
+        ui_rointerop.shutil, "which", autospec=True, return_value=None
+    )
+    def test_given_missing_cbfstool_when_warn_only_then_records_failure(
+        self, _mock_which: mock.MagicMock
+    ) -> None:
+        ro_uri = "gs://firmware-image-archive/lapis.16650.89.0.tar.bz2"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = pathlib.Path(temporary_directory)
+            workspace = _populate_lapis_workspace(root, ro_uri)
+            custom_report = root / "missing_tool_report.json"
+            with self.assertLogs(level="WARNING"):
+                exit_code = ui_rointerop.run_ui_rointerop_tests(
+                    firmware_targets=("fatcat",),
+                    checkout_root=root,
+                    warn_only=True,
+                    build_root=workspace.build_root,
+                    results_output_path=custom_report,
+                )
+
+            report = json.loads(custom_report.read_text(encoding="utf-8"))
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(report["counts"]["failed"], 1)
+        self.assertEqual(report["results"][0]["check_name"], "missing-cbfstool")
 
 
 if __name__ == "__main__":
